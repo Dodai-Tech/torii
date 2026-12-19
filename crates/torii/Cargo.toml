@@ -1,0 +1,28 @@
+[package]
+name = "torii"
+description = "A Rust-native network gateway and controller for your own hardware."
+readme = "../../README.md"
+keywords = []
+categories = ["command-line-utilities"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "torii"
+path = "src/lib.rs"
+
+[[bin]]
+name = "torii"
+path = "src/main.rs"
+
+[dependencies]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
