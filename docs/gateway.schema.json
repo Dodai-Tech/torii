@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RawConfig",
+  "type": "object",
+  "properties": {
+    "firewall": {
+      "$ref": "#/$defs/Firewall"
+    },
+    "lan": {
+      "$ref": "#/$defs/Lan"
+    },
+    "wan": {
+      "$ref": "#/$defs/Wan"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "wan",
+    "lan",
+    "firewall"
+  ],
+  "$defs": {
+    "Firewall": {
+      "type": "object",
+      "properties": {
+        "wan_ingress": {
+          "description": "Must explicitly be `deny`.",
+          "$ref": "#/$defs/Ingress"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "wan_ingress"
+      ]
+    },
+    "Ingress": {
+      "type": "string",
+      "enum": [
+        "deny"
+      ]
+    },
+    "Lan": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "IPv4 address assigned to the gateway on the LAN.",
+          "type": "string"
+        },
+        "interface": {
+          "type": "string"
+        },
+        "prefix": {
+          "description": "LAN network prefix length (1 through 30).",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "interface",
+        "address",
+        "prefix"
+      ]
+    },
+    "Wan": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "Currently only DHCP is supported as desired WAN addressing.",
+          "$ref": "#/$defs/WanAddress"
+        },
+        "interface": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "interface",
+        "address"
+      ]
+    },
+    "WanAddress": {
+      "type": "string",
+      "enum": [
+        "dhcp"
+      ]
+    }
+  }
+}

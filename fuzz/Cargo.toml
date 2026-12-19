@@ -15,8 +15,8 @@ torii = { path = "../crates/torii" }
 [workspace]
 
 [[bin]]
-name = "parse_kv"
-path = "fuzz_targets/parse_kv.rs"
+name = "gateway_config"
+path = "fuzz_targets/gateway_config.rs"
 test = false
 doc = false
 bench = false

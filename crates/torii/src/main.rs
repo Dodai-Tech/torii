@@ -1,48 +1,52 @@
-//! The `torii` command: parses arguments and wires stdin/stdout to the library.
+//! Command-line I/O for the offline gateway planner.
 
-use std::io::{self, BufRead, Write};
+use std::fs::File;
+use std::io::{self, Read};
 use std::process::ExitCode;
 
-const HELP: &str = "\
-torii — A Rust-native network gateway and controller for your own hardware.
-
-Usage: torii [OPTIONS]
-  Reads `key = value` lines on stdin and prints `key<TAB>value`.
-
-Options:
-  -h, --help     Print help
-  -V, --version  Print version";
+const HELP: &str = "torii — offline gateway configuration tools\n\nUsage: torii <validate|plan> <config.toml>\n       torii --help | --version\n\nNo command applies changes to the host.";
 
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
-        Some("-V" | "--version") => {
-            println!("torii {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
-        Some("-h" | "--help") => {
-            println!("{HELP}");
-            ExitCode::SUCCESS
-        }
-        Some(other) => {
-            eprintln!("unknown argument: {other}\n\n{HELP}");
-            ExitCode::from(2)
-        }
-        None => match run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+        println!("torii {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if args.len() != 2 || (args[0] != "validate" && args[0] != "plan") {
+        eprintln!("{HELP}");
+        return ExitCode::from(2);
+    }
+    let path = std::path::Path::new(&args[1]);
+    match read_config(path).and_then(|text| torii::parse_config(&text).map_err(io::Error::other)) {
+        Ok(config) => {
+            if args[0] == "plan" {
+                print!("{}", torii::plan(&config));
+            } else {
+                println!("Configuration valid (no changes applied)");
             }
-        },
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}: {error}", path.display());
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn run() -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        if let Some((k, v)) = torii::parse_kv(&line?) {
-            writeln!(out, "{k}\t{v}")?;
-        }
+fn read_config(path: &std::path::Path) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take((torii::MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > torii::MAX_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration exceeds 65536 bytes",
+        ));
     }
-    Ok(())
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
