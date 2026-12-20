@@ -60,7 +60,8 @@ export def validate_guard [approved: bool, os: string, uid: string] {
 }
 
 # Never ignore the exit status of an external command.
-def checked [args: list<string>] {
+def checked [command: list] {
+    let args = ($command | each {|arg| $arg | into string })
     let r = (do { run-external $args.0 ...($args | skip 1) } | complete)
     if $r.exit_code != 0 { error make {msg: $"command failed: ($args | str join ' ')\n($r.stderr)"} }
     $r.stdout
