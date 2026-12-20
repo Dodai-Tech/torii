@@ -26,8 +26,8 @@ The file requires distinct WAN and LAN interface names, WAN IPv4 DHCP, a LAN IPv
 ## Roadmap
 
 - **Now:** offline validation, deterministic intent and nftables previews, and read-only Linux interface inventory.
-- **Router foundation:** [IPv4 forwarding lab and roadmap](docs/router-roadmap.md), [apply/rollback state model](docs/transactions.md), [offline DHCP allocator and narrow wire codec](docs/dhcp.md), and [Protobuf gateway status](docs/gateway-status.md). Next: a live apply executor with persistent rollback, then WAN and LAN services.
-- **Apps foundation:** a declarative [app catalog](docs/apps-catalog.md), an [Incus request draft](docs/incus.md), and a [non-graphical console example](docs/console-apps.md). Run `cargo run --locked --example apps_console` to preview AdGuard Home on a sample host. Torii cannot install containers or change DNS yet.
+- **Router foundation:** [IPv4 forwarding lab and roadmap](docs/router-roadmap.md), an [experimental apply/rollback coordinator](docs/transactions.md), [offline DHCP sessions](docs/dhcp.md), and [Protobuf gateway status](docs/gateway-status.md). The [Linux lab](docs/lab-firewall.md) exercises explicit restoration; production apply, durable confirmation, and a DHCP listener are not available.
+- **Apps foundation:** a declarative [app catalog](docs/apps-catalog.md), an [offline Incus lifecycle plan](docs/incus.md), and a [read-only Fusuma desktop prototype](docs/console-apps.md). Torii cannot install containers or change DNS yet.
 - **Future:** controller, Fusuma Console, and Proxmox LXC packaging for the controller.
 - **Future:** bootable appliance images and installer. See [deployment targets](docs/deployment.md) for ARM64 Raspberry Pi and x86-64 laptops, PCs, and servers.
 
