@@ -6,6 +6,7 @@ pub mod apps;
 pub mod firewall;
 pub mod incus;
 pub mod inventory;
+pub mod transaction;
 
 use std::net::Ipv4Addr;
 
