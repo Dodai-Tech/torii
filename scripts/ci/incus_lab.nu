@@ -95,7 +95,7 @@ def lab [name: string, temp: string] {
 
     # Pin an Ubuntu Noble package version; apt verifies the signed repository.
     ^sudo -n apt-get -o Acquire::Retries=5 update -qq
-    ^sudo -n apt-get -o Acquire::Retries=5 install -y --no-install-recommends $"incus=($INCUS_VERSION)" dnsutils btrfs-progs
+    ^sudo -n apt-get -o Acquire::Retries=5 install -y --no-install-recommends $"incus=($INCUS_VERSION)" dnsutils dnsmasq-base btrfs-progs
     ^sudo -n incus admin init --minimal
     let instances = (^sudo -n incus list --format=json | from json)
     if not ($instances | is-empty) { error make {msg: "Incus is not empty; refusing to run"} }
