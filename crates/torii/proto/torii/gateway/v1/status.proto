@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package torii.gateway.v1;
+
+// A gateway's self-reported, point-in-time state. Not a reachability verdict.
+message GatewayStatus {
+  // Opaque identifier assigned by a future enrollment mechanism; empty means unknown.
+  string gateway_id = 1;
+  // Optional UTC Unix observation time in milliseconds; absent means unknown.
+  optional uint64 observed_at_unix_ms = 2;
+  // Availability of this inventory observation, not controller connectivity.
+  InventoryAvailability inventory_availability = 3;
+  // Interfaces present at observation time; not an atomic kernel snapshot.
+  repeated NetworkInterface interfaces = 4;
+}
+
+// An interface as observed on the gateway; fields can be absent independently.
+message NetworkInterface {
+  // Original platform name bytes. Linux names need not be UTF-8.
+  bytes name = 1;
+  // Kernel interface index when available.
+  optional uint32 index = 2;
+  // MTU in bytes when available.
+  optional uint32 mtu = 3;
+  // Reported kernel operational state, not internet reachability.
+  InterfaceState state = 4;
+}
+
+// Missing inventory differs from a successfully observed empty interface list.
+enum InventoryAvailability {
+  // Unspecified or unrecognized values must not be interpreted as available.
+  INVENTORY_AVAILABILITY_UNSPECIFIED = 0;
+  // Inventory was read successfully, even when it contains zero interfaces.
+  INVENTORY_AVAILABILITY_AVAILABLE = 1;
+  // The inventory read failed or was unsupported.
+  INVENTORY_AVAILABILITY_UNAVAILABLE = 2;
+}
+
+// A kernel observation, not a connection-health verdict.
+enum InterfaceState {
+  // Includes missing or unrecognized states.
+  INTERFACE_STATE_UNSPECIFIED = 0;
+  // Kernel reports the interface up.
+  INTERFACE_STATE_UP = 1;
+  // Kernel reports the interface down.
+  INTERFACE_STATE_DOWN = 2;
+  // Kernel reports the interface dormant.
+  INTERFACE_STATE_DORMANT = 3;
+  // A lower layer is down.
+  INTERFACE_STATE_LOWER_LAYER_DOWN = 4;
+  // Kernel reports the interface under test.
+  INTERFACE_STATE_TESTING = 5;
+  // The interface hardware is not present.
+  INTERFACE_STATE_NOT_PRESENT = 6;
+  // The kernel explicitly reported unknown.
+  INTERFACE_STATE_UNKNOWN = 7;
+}
