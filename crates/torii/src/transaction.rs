@@ -31,7 +31,14 @@ pub enum Action {
     /// Apply this candidate revision.
     Apply(Revision),
     /// Restore the last confirmed revision, after stopping any in-flight apply.
-    Restore(Revision),
+    Restore {
+        /// The last confirmed revision to restore.
+        target: Revision,
+        /// Candidate whose mutation is being undone.
+        candidate: Revision,
+        /// Attempt number, unique for this candidate.
+        attempt: u64,
+    },
     /// No host operation is required.
     None,
 }
@@ -52,6 +59,10 @@ pub enum Error {
     InvalidPhase,
     /// The event refers to a different candidate revision.
     WrongRevision,
+    /// A callback belongs to an earlier restore attempt.
+    WrongAttempt,
+    /// Restore attempt identifiers are exhausted; remain degraded.
+    AttemptsExhausted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,8 +70,8 @@ enum State {
     Idle,
     Applying { revision: Revision, deadline: u64 },
     Awaiting { revision: Revision, deadline: u64 },
-    Restoring { revision: Revision },
-    Degraded { revision: Revision },
+    Restoring { revision: Revision, attempt: u64 },
+    Degraded { revision: Revision, attempt: u64 },
 }
 
 /// In-memory model of one gateway's changes, without I/O or persistence.
@@ -201,17 +212,29 @@ impl Transaction {
     ///
     /// # Errors
     /// Rejects a result for the wrong phase or candidate.
-    pub fn restored(&mut self, revision: Revision, success: bool) -> Result<(), Error> {
-        let State::Restoring { revision: expected } = self.state else {
+    pub fn restored(
+        &mut self,
+        revision: Revision,
+        attempt: u64,
+        success: bool,
+    ) -> Result<(), Error> {
+        let State::Restoring {
+            revision: expected,
+            attempt: expected_attempt,
+        } = self.state
+        else {
             return Err(Error::InvalidPhase);
         };
         if revision != expected {
             return Err(Error::WrongRevision);
         }
+        if attempt != expected_attempt {
+            return Err(Error::WrongAttempt);
+        }
         self.state = if success {
             State::Idle
         } else {
-            State::Degraded { revision }
+            State::Degraded { revision, attempt }
         };
         Ok(())
     }
@@ -221,15 +244,24 @@ impl Transaction {
     /// # Errors
     /// Returns [`Error::InvalidPhase`] unless the transaction is degraded.
     pub fn retry_restore(&mut self) -> Result<Action, Error> {
-        let State::Degraded { revision } = self.state else {
+        let State::Degraded { revision, attempt } = self.state else {
             return Err(Error::InvalidPhase);
         };
-        Ok(self.restore(revision))
+        let next = attempt.checked_add(1).ok_or(Error::AttemptsExhausted)?;
+        Ok(self.restore_attempt(revision, next))
     }
 
     fn restore(&mut self, revision: Revision) -> Action {
-        self.state = State::Restoring { revision };
-        Action::Restore(self.last_good)
+        self.restore_attempt(revision, 1)
+    }
+
+    fn restore_attempt(&mut self, revision: Revision, attempt: u64) -> Action {
+        self.state = State::Restoring { revision, attempt };
+        Action::Restore {
+            target: self.last_good,
+            candidate: revision,
+            attempt,
+        }
     }
 }
 
@@ -254,10 +286,17 @@ mod tests {
     fn failed_partial_apply_restores_and_never_promotes() -> Result<(), Error> {
         let mut tx = Transaction::new(3);
         tx.begin(3, 4, 0, 5)?;
-        assert_eq!(tx.applied(4, false, 1), Ok(Action::Restore(3)));
+        assert_eq!(
+            tx.applied(4, false, 1),
+            Ok(Action::Restore {
+                target: 3,
+                candidate: 4,
+                attempt: 1
+            })
+        );
         assert_eq!(tx.last_good(), 3);
         assert_eq!(tx.begin(3, 5, 1, 5), Err(Error::Busy));
-        tx.restored(4, true)?;
+        tx.restored(4, 1, true)?;
         assert_eq!(tx.begin(3, 4, 2, 5), Err(Error::StaleRevision));
         Ok(())
     }
@@ -271,11 +310,18 @@ mod tests {
                 tx.applied(11, true, 1)?;
             }
             assert_eq!(tx.tick(4), Action::None);
-            assert_eq!(tx.tick(5), Action::Restore(10));
+            assert_eq!(
+                tx.tick(5),
+                Action::Restore {
+                    target: 10,
+                    candidate: 11,
+                    attempt: 1
+                }
+            );
             assert_eq!(tx.tick(6), Action::None);
             assert_eq!(tx.applied(11, true, 6), Err(Error::InvalidPhase));
             assert_eq!(tx.confirm(11, 6), Err(Error::InvalidPhase));
-            tx.restored(11, true)?;
+            tx.restored(11, 1, true)?;
             assert_eq!(tx.last_good(), 10);
         }
         Ok(())
@@ -285,11 +331,25 @@ mod tests {
     fn expired_confirmation_and_late_apply_trigger_rollback() -> Result<(), Error> {
         let mut tx = Transaction::new(1);
         tx.begin(1, 2, 0, 5)?;
-        assert_eq!(tx.applied(2, true, 5), Ok(Action::Restore(1)));
-        tx.restored(2, true)?;
+        assert_eq!(
+            tx.applied(2, true, 5),
+            Ok(Action::Restore {
+                target: 1,
+                candidate: 2,
+                attempt: 1
+            })
+        );
+        tx.restored(2, 1, true)?;
         tx.begin(1, 3, 5, 10)?;
         tx.applied(3, true, 6)?;
-        assert_eq!(tx.confirm(3, 10), Ok(Action::Restore(1)));
+        assert_eq!(
+            tx.confirm(3, 10),
+            Ok(Action::Restore {
+                target: 1,
+                candidate: 3,
+                attempt: 1
+            })
+        );
         Ok(())
     }
 
@@ -298,13 +358,36 @@ mod tests {
         let mut tx = Transaction::new(1);
         tx.begin(1, 2, 0, 5)?;
         tx.applied(2, false, 1)?;
-        tx.restored(2, false)?;
+        tx.restored(2, 1, false)?;
         assert_eq!(tx.phase(), Phase::Degraded);
         assert_eq!(tx.begin(1, 3, 1, 5), Err(Error::Busy));
-        assert_eq!(tx.retry_restore(), Ok(Action::Restore(1)));
-        tx.restored(2, true)?;
+        assert_eq!(
+            tx.retry_restore(),
+            Ok(Action::Restore {
+                target: 1,
+                candidate: 2,
+                attempt: 2
+            })
+        );
+        assert_eq!(tx.restored(2, 1, true), Err(Error::WrongAttempt));
+        assert_eq!(tx.phase(), Phase::Restoring);
+        tx.restored(2, 2, true)?;
         assert_eq!(tx.phase(), Phase::Idle);
         assert_eq!(tx.last_good(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_restore_callback_cannot_complete_later_attempt() -> Result<(), Error> {
+        let mut tx = Transaction::new(1);
+        tx.begin(1, 2, 0, 5)?;
+        tx.applied(2, false, 1)?;
+        tx.restored(2, 1, false)?;
+        tx.retry_restore()?;
+        assert_eq!(tx.restored(2, 1, true), Err(Error::WrongAttempt));
+        assert_eq!(tx.phase(), Phase::Restoring);
+        tx.restored(2, 2, true)?;
+        assert_eq!(tx.phase(), Phase::Idle);
         Ok(())
     }
 

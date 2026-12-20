@@ -7,6 +7,7 @@ pub mod dhcp;
 pub mod firewall;
 pub mod incus;
 pub mod inventory;
+pub mod recovery;
 pub mod status;
 pub mod transaction;
 
