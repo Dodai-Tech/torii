@@ -177,6 +177,16 @@ impl<E: Executor, C: Clock> Coordinator<E, C> {
             self.sealed = true;
             return Err(error);
         }
+        let before_apply = self.time();
+        if !matches!(before_apply.as_ref(), Ok(tick) if *tick < deadline) {
+            let action = self.tx.applied(revision, false, now).map_err(tx_error)?;
+            self.run_action(action)?;
+            before_apply?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "candidate expired before apply",
+            ));
+        }
         let result = self.executor.apply(&config);
         let after = self.time();
         let success = result.is_ok() && after.is_ok();

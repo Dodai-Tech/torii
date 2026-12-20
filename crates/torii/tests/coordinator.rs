@@ -78,7 +78,7 @@ fn timeout_restores_known_good_after_write_ahead() -> io::Result<()> {
         1,
         CONFIG.into(),
         fake.clone(),
-        clock(&[1, 2, 10]),
+        clock(&[1, 1, 2, 10]),
     )?;
     let candidate = CONFIG.replace("192.168.10.1", "192.168.20.1");
     c.begin(1, 2, &candidate, 10)?;
@@ -101,7 +101,7 @@ fn confirmation_is_not_a_durable_checkpoint_and_seals_new_changes() -> io::Resul
         1,
         CONFIG.into(),
         fake.clone(),
-        clock(&[1, 2, 3]),
+        clock(&[1, 1, 2, 3]),
     )?;
     c.begin(1, 2, CONFIG, 10)?;
     c.confirm(2)?;
@@ -119,8 +119,13 @@ fn partial_apply_and_failed_restore_block_until_retry() -> io::Result<()> {
     let tmp = Temp::new()?;
     let fake = Fake::default();
     fake.0.borrow_mut().failures = [true, true, false].into();
-    let mut c =
-        Coordinator::initialize(tmp.journal(), 1, CONFIG.into(), fake, clock(&[1, 2, 3, 4]))?;
+    let mut c = Coordinator::initialize(
+        tmp.journal(),
+        1,
+        CONFIG.into(),
+        fake,
+        clock(&[1, 1, 2, 3, 4]),
+    )?;
     assert!(c.begin(1, 2, CONFIG, 10).is_err());
     assert_eq!(c.phase(), Phase::Degraded);
     assert!(c.begin(1, 3, CONFIG, 10).is_err());
@@ -162,7 +167,7 @@ fn late_apply_and_clock_regression_restore_not_confirm() -> io::Result<()> {
         1,
         CONFIG.into(),
         fake.clone(),
-        clock(&[1, 10, 11, 10]),
+        clock(&[1, 1, 10, 11, 10]),
     )?;
     assert_eq!(
         c.begin(1, 2, CONFIG, 10).expect_err("expired").kind(),
@@ -175,6 +180,27 @@ fn late_apply_and_clock_regression_restore_not_confirm() -> io::Result<()> {
 }
 
 #[test]
+fn deadline_during_journal_write_never_applies_candidate() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    let fake = Fake::default();
+    let mut c = Coordinator::initialize(
+        tmp.journal(),
+        1,
+        CONFIG.into(),
+        fake.clone(),
+        clock(&[1, 10]),
+    )?;
+    let candidate = CONFIG.replace("192.168.10.1", "192.168.20.1");
+    assert_eq!(
+        c.begin(1, 2, &candidate, 10).expect_err("expired").kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(fake.0.borrow().calls, 1);
+    assert!(fake.0.borrow().plans[0].contains("192.168.10.1"));
+    Ok(())
+}
+
+#[test]
 fn expired_confirmation_restores_and_wrong_revision_does_nothing() -> io::Result<()> {
     let tmp = Temp::new()?;
     let fake = Fake::default();
@@ -183,7 +209,7 @@ fn expired_confirmation_restores_and_wrong_revision_does_nothing() -> io::Result
         1,
         CONFIG.into(),
         fake.clone(),
-        clock(&[1, 2, 3, 10]),
+        clock(&[1, 1, 2, 3, 10]),
     )?;
     c.begin(1, 2, CONFIG, 10)?;
     assert!(c.confirm(9).is_err());
@@ -218,7 +244,7 @@ fn recover_rejects_reuse_of_aborted_candidate_revision() -> io::Result<()> {
         1,
         CONFIG.into(),
         fake.clone(),
-        clock(&[1, 2]),
+        clock(&[1, 1, 2]),
     )?;
     c.begin(1, 2, CONFIG, 10)?;
     drop(c);
