@@ -1,3 +1,8 @@
 # torii
 
-Offline gateway configuration parser, validator, and nftables preview, plus a read-only Linux interface inventory and CLI. The Incus module also constructs an [incomplete offline container request draft](../../docs/incus.md); it does not contact Incus or install apps. See the [workspace README](../../README.md) and [configuration reference](../../docs/configuration.md). The [transaction and recovery foundations](../../docs/transactions.md) model rollback and persist a bounded recovery intent but are not wired to an executor. No networking or firewall changes are performed. The configured Kani harness targets only subnet-mask arithmetic for all IPv4 bit patterns and prefixes 1–30; Kani has not yet been run on this change. See [development notes](../../docs/development.md) for proof and security test limits.
+Rust gateway configuration validation, offline firewall preview, and read-only Linux interface inventory. See the [workspace README](../../README.md) and [configuration reference](../../docs/configuration.md).
+
+- [Incus request draft](../../docs/incus.md): offline; does not contact Incus or install apps.
+- [Transaction and recovery](../../docs/transactions.md): offline rollback model and journal; not connected to an executor.
+- [Firewall executor](../../docs/lab-firewall.md): writes only in a namespace it creates on a disposable GitHub-hosted Linux VM. Normal CLI commands make no network changes.
+- [Development](../../docs/development.md): tests, security tooling, fuzzing, and bounded IPv4 subnet proofs.
