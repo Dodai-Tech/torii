@@ -25,7 +25,7 @@ pub fn render(config: &Config) -> Result<String, AddrParseError> {
     let raw = &config.0;
     let ip: Ipv4Addr = raw.lan.address.parse()?;
     let prefix = raw.lan.prefix;
-    let network = Ipv4Addr::from(u32::from(ip) & (u32::MAX << (32 - prefix)));
+    let network = Ipv4Addr::from(network_address(u32::from(ip), prefix));
     let lan = &raw.lan.interface;
     let wan = &raw.wan.interface;
     Ok(format!(
@@ -46,12 +46,55 @@ pub fn render(config: &Config) -> Result<String, AddrParseError> {
     ))
 }
 
+// The public parser validates prefix in 1..=30 before constructing Config.
+fn network_address(ip: u32, prefix: u8) -> u32 {
+    ip & (u32::MAX << (32 - prefix))
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::network_address;
+
+    /// All 32-bit addresses with prefix lengths 1..=30: network bits are
+    /// preserved, host bits cleared, and the address lies in its subnet.
+    #[kani::proof]
+    fn subnet_mask_invariants() {
+        let ip: u32 = kani::any();
+        let prefix: u8 = kani::any();
+        kani::assume((1..=30).contains(&prefix));
+        let network = network_address(ip, prefix);
+        let host_mask = u32::MAX >> prefix;
+        assert_eq!(network & host_mask, 0);
+        assert_eq!(network | (ip & host_mask), ip);
+        assert!(network <= ip);
+        assert!(ip <= (network | host_mask));
+    }
+
+    /// Negative control: this deliberately false assertion must be detected.
+    #[kani::proof]
+    #[kani::should_panic]
+    fn verifier_negative_control() {
+        let input: u8 = kani::any();
+        assert!(input < u8::MAX);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::render;
+    use super::{network_address, render};
     use crate::parse_config;
 
     const EXAMPLE: &str = include_str!("../../../examples/gateway.toml");
+
+    #[test]
+    fn network_address_masks_all_supported_prefix_lengths() {
+        for prefix in 1..=30 {
+            for ip in [0_u32, 1, 0xc0a8_0a81, u32::MAX] {
+                let expected = (ip >> (32 - prefix)) << (32 - prefix);
+                assert_eq!(network_address(ip, prefix), expected);
+            }
+        }
+    }
 
     #[test]
     fn renders_exact_example_policy() -> Result<(), Box<dyn std::error::Error>> {

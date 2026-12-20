@@ -1,0 +1,23 @@
+name: Kani
+
+on:
+  schedule:
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kani:
+    name: Bounded IPv4 subnet proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # Kani installs the nightly toolchain bundled with this pinned verifier.
+      - name: Verify IPv4 arithmetic
+        uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
+        with:
+          kani-version: "0.68.0"
+          args: "-p torii --lib"

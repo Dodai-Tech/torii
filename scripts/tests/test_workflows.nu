@@ -1,9 +1,8 @@
 #!/usr/bin/env nu
 # ── Torii · test_workflows.nu ────────────────────────────────────
-# GitHub and Gitea run the same CI: every workflow exists on both hosts (except
-# GitHub's Dependabot auto-merge and Gitea's actions-update, its Dependabot
-# stand-in), the nightlies keep their schedules, the justfile can start each
-# nightly on demand, and all scripting is Nushell.
+# GitHub and Gitea run the same CI, except for GitHub-only auto-merge,
+# macOS and Kani and Gitea-only actions-update. The shared nightlies keep
+# their schedules, the justfile can start them, and scripting is Nushell.
 
 use std/assert
 use runner.nu *
@@ -27,8 +26,17 @@ const NIGHTLIES = [[file github gitea];
     ["fuzz.yml" "0 4 * * *" "0 4 * * *"]]
 
 def "test workflows: both hosts have the same workflows" [] {
-    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml"])
+    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml"])
     assert equal $gh (workflows ".gitea" | where $it != "actions-update.yml")
+}
+
+def "test workflows: bounded proof runs independently on GitHub" [] {
+    let wf = open (root | path join .github workflows kani.yml)
+    assert equal (cron ".github" "kani.yml") ["30 4 * * *"]
+    assert ("workflow_dispatch" in ($wf.on | columns)) "manual Kani run is available"
+    let step = $wf.jobs.kani.steps | where {|s| ($s.uses? | default "") | str starts-with "model-checking/kani-github-action@" } | first
+    assert equal $step.with.kani-version "0.68.0"
+    assert equal $step.with.args "-p torii --lib"
 }
 
 def "test workflows: gitea bumps its actions nightly" [] {

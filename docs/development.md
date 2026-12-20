@@ -2,7 +2,15 @@
 
 Parsing, validation, and nftables rendering are pure library functions. The `interfaces` command reads only local Linux sysfs; its output is not an atomic snapshot and does not establish connectivity. Future apply work needs a separate Linux implementation, isolated network tests, safe defaults, recovery and rollback before use as a gateway.
 
-The `gateway_config` fuzz target checks deterministic plans for successfully parsed arbitrary input. `cargo test --workspace` exercises the example, invalid values, schema freshness and real CLI execution. `just check-all` is the project gate. Run fuzzing separately with a nightly toolchain (`just fuzz-all`); the gate does not run fuzzing or test real networking. A local macOS run passed `just check-all`; `cargo +nightly fuzz run gateway_config -- -max_total_time=10` completed 537,161 inputs without a failure. This short run is not exhaustive. No VM, hardware, controller, LXC, appliance media, IPv6 or actual firewall operation has been verified.
+The `gateway_config` fuzz target checks deterministic plans and firewall previews for successfully parsed arbitrary input, including a default-drop forward chain. `cargo test --workspace` exercises the example, invalid values, schema freshness and real CLI execution. `just check-all` is the project gate. Run fuzzing separately with a nightly toolchain (`just fuzz-all`); the gate does not run fuzzing or test real networking. A macOS run seeded with `examples/gateway.toml` completed 468,150 inputs in 11 seconds without a failure. This short run is not exhaustive.
+
+## Security and bounded verification
+
+The existing scheduled security workflows run `cargo audit`, `cargo deny check`, and additional dependency checks; a separate workflow runs Gitleaks over git history and fuzz workflows exercise every target. Locally, `cargo audit`, `cargo deny check`, and `gitleaks git --redact --no-banner .` passed; `cargo deny` warned about unused license allowances and duplicate `winnow` versions. These checks do not establish that the router is secure. At `d143682`, GitHub CI, Fuzz and Secrets succeeded; the latest Security success was at `724d6ba`.
+
+The GitHub-only `Kani` workflow runs on schedule or manually, independently of releases. It pins Kani 0.68.0 and its bundled Rust toolchain. With that Kani version installed, run `cargo kani -p torii --lib`. The `subnet_mask_invariants` harness checks the private renderer helper for every 32-bit IP and prefix 1–30: preserved network bits, cleared host bits, and containment. A deliberate expected-panic negative control checks that the verifier detects a failing assertion. This verifies neither the parser nor the rendered rules, Linux, nftables, connectivity, or router security. **Kani was not available locally and neither harness nor the CI job has been run yet**; run the workflow and check both results before describing these as proven. As a sensitivity check, deliberately alter the real subnet helper in a disposable checkout and confirm the harness fails, then restore it. That mutation check has not yet been performed.
+
+No VM, hardware, controller, LXC, appliance media, IPv6 or actual firewall operation has been verified.
 
 ## Controller direction
 

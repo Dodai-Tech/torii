@@ -32,7 +32,7 @@ The file requires distinct WAN and LAN interface names, WAN IPv4 DHCP, a LAN IPv
 
 ## Development
 
-`just check-all` runs formatting, Clippy, tests, documentation, version checks, unused dependency checks and Nushell tests. `just fuzz-all` runs fuzz targets on nightly. See [development notes](docs/development.md). The workspace has a pure logic library and thin CLI in `crates/torii`, fuzz targets in `fuzz/`, and Nushell development tooling in `scripts/`. GitHub, Gitea and Codeberg workflow templates are provided; they are not evidence that a remote CI run has passed. Releases and the changelog use the scaffold's tooling.
+`just check-all` runs formatting, Clippy, tests, documentation, version checks, unused dependency checks and Nushell tests. `just fuzz-all` runs fuzz targets on nightly. Security workflows run cargo-audit, cargo-deny and Gitleaks. A separate scheduled/manual GitHub Kani job is configured to check IPv4 subnet-mask arithmetic for all 32-bit addresses with prefixes 1–30; Kani has not yet been run on this change. This narrow check does not verify the router, TOML parser, rendered firewall, or live nftables behavior. See [development notes](docs/development.md). The workspace has a pure logic library and thin CLI in `crates/torii`, fuzz targets in `fuzz/`, and Nushell development tooling in `scripts/`. GitHub, Gitea and Codeberg workflow templates are provided; they are not evidence that a remote CI run has passed. Releases and the changelog use the scaffold's tooling.
 
 ## License
 
