@@ -1,0 +1,22 @@
+name: Incus AdGuard lab
+
+# Disposable GitHub-hosted VM only; never scheduled, PR-triggered, or self-hosted.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  incus-lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Run disposable Incus AdGuard smoke lab
+        run: nu scripts/ci/incus_lab.nu

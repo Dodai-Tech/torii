@@ -14,4 +14,14 @@ References: [official REST API overview](https://github.com/lxc/incus/blob/main/
 
 ## Verification
 
-Unit tests compare the serialized draft to the expected API-shaped JSON and cover malformed names and image fingerprints. They are mocked/offline checks, not a live Incus request. A real daemon, effective security settings, LXC creation, storage/network isolation, and Raspberry Pi/Proxmox behavior have not been verified. Proxmox uses a separate API and is not implemented here.
+Unit tests compare the serialized draft to the expected API-shaped JSON and cover malformed names and image fingerprints. They are mocked/offline checks, not a live Incus request.
+
+### Manual disposable runner experiment
+
+The GitHub-only **Incus AdGuard lab** workflow is manual (`workflow_dispatch`) and uses a fresh GitHub-hosted Ubuntu 24.04 VM, never a self-hosted runner. Start it from the Actions page only after reviewing its exact commit. The Nushell script refuses other environments; this environment check prevents accidents but is not an attestation, and a malicious person who can run code on a host can spoof it. Do not run it on a persistent machine or expose it to untrusted pull requests. The lab installs packages and changes networking on the disposable VM. Cleanup runs on success or error; the VM is discarded even if the job is interrupted.
+
+The script installs a pinned Ubuntu Incus package from signed apt metadata, resolves the Debian 12 image once from the Linux Containers image service, records its full fingerprint in job logs, and copies that exact image. The image stream changes over time: the fingerprint is an immutable run record, **not an independently pinned image release or a signature verification**. AdGuard Home v1.0.2 is pinned to the upstream release's published SHA-256 digest; the archive is verified before extracting its one executable. The Incus API/service, Ubuntu packages, image service, and AdGuard release publisher remain trust assumptions.
+
+The intended lab creates a no-profile, unprivileged container and checks its UID map, with CPU and RAM limits, a 3 GiB loop-backed Btrfs pool, and a private bridge with no NAT, routing, DHCP, or IPv6. It configures AdGuard through its setup API without changing the runner's DNS or DHCP, adds a local DNS rewrite, tests it, stops the container and checks DNS fails, then starts it and tests again. Ports are not published to WAN. Cleanup targets only the run-namespaced container, pool and bridge; installed packages and the disposable VM itself are left to the GitHub runner's destruction. The image and pool files require available runner disk space; the test fails rather than falling back to an unbounded or privileged setup.
+
+**Status:** local parser, guard, and workflow tests can run without Linux; this live workflow has not yet been executed. It invokes Incus directly and does not exercise Torii's incomplete request draft, router forwarding, controller, or Console. No live daemon, actual LXC isolation, app install, or Raspberry Pi/Proxmox behavior is verified until those specific tests run. Proxmox uses a separate API and is not implemented here.

@@ -26,8 +26,17 @@ const NIGHTLIES = [[file github gitea];
     ["fuzz.yml" "0 4 * * *" "0 4 * * *"]]
 
 def "test workflows: both hosts have the same workflows" [] {
-    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml"])
+    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml"])
     assert equal $gh (workflows ".gitea" | where $it != "actions-update.yml")
+}
+
+def "test workflows: Incus lab is manual and GitHub hosted only" [] {
+    let wf = open (root | path join .github workflows incus-lab.yml)
+    assert equal ($wf.on | columns) ["workflow_dispatch"]
+    assert equal $wf.jobs.incus-lab.runs-on "ubuntu-24.04"
+    let run_steps = ($wf.jobs.incus-lab.steps | where {|s| $s.run? != null } | get run)
+    assert equal $run_steps ["nu scripts/ci/incus_lab.nu"]
+    assert equal $wf.permissions.contents "read"
 }
 
 def "test workflows: bounded proof runs independently on GitHub" [] {
