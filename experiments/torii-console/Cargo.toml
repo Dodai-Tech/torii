@@ -1,0 +1,15 @@
+[package]
+name = "torii-console-prototype"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+license = "MIT"
+
+# A separate workspace: the gateway's normal build never compiles a GUI.
+[workspace]
+
+[dependencies]
+fusuma = "=0.3.1"
+fusuma-platform-desktop = "=0.3.1"
+torii = { path = "../../crates/torii", version = "0.1" }
