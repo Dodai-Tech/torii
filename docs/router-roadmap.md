@@ -1,6 +1,6 @@
 # Router implementation and isolated forwarding lab
 
-Torii is a gateway **preview**, not yet a working or secure router. The app platform does not replace the router work below. No automatic apply, DHCP service, controller, management UI or fail-safe rollback exists yet.
+Torii is a gateway **prototype**, not ready to replace a production router. The app platform does not replace the router work below. Production apply, a DHCP listener, a controller, and fail-safe rollback remain unimplemented.
 
 ## Isolated Linux lab
 
@@ -17,12 +17,18 @@ The LAN and WAN endpoints are synthetic namespaces with no connection to real ne
 
 The same namespaces remain up for a second phase. The lab sends an intentionally invalid nftables batch that deletes the Torii table then adds a rule to a nonexistent chain. It checks that nft rejects the batch, the active table is unchanged, and the same WAN denial and LAN sentinels still work. This checks kernel nftables batch atomicity, not a Torii apply executor, timed rollback, or restoration of a successfully applied policy. The script accepts no app or arbitrary-command callback. Re-running before and after stopping an app uses separate namespaces and cannot establish app coexistence on one gateway.
 
-The original forwarding checks passed on a GitHub-hosted Ubuntu VM in run `50649297595`. The new atomic-rejection phase and continued-sentinel check are not yet verified on Linux. Ordinary Nushell tests check the guard, command construction and fixed candidate without executing privileged networking. Passing the lab covers only selected IPv4 ICMP paths and does not establish host INPUT protection, IPv6, concurrency, persistence, update safety, real management service, or live rollback.
+The [GitHub-hosted Linux run](https://github.com/Dodai-Tech/torii/actions/runs/50667956005) passed the forwarding and atomic-rejection checks. The separate [Rust executor example](lab-firewall.md) also applied a valid but disruptive policy and explicitly restored forwarding in the same topology. This covers selected IPv4 ICMP paths, not host INPUT protection, IPv6, timed rollback, or a real management service. The Incus/AdGuard job passed on a separate VM, so coexistence on one appliance remains unverified.
 
-## Roadmap — none implemented yet
+## Current foundations
 
-1. **Safe gateway apply:** test Torii-generated nftables in an isolated VM, then build explicit privileged apply, validate-before-commit, local recovery, transactional persistence and timed rollback. Protect router-local INPUT separately; handle existing firewall coexistence and IPv6 deliberately. Prove restoration after failures and loss of management.
-2. **Basic IPv4 gateway:** discover/select NICs; acquire and renew WAN DHCP; manage LAN address, routes, forwarding and NAT; provide LAN DHCP with reservations and an explicitly chosen DNS resolver and fallback. Prove reboot behavior and controller-loss continuity.
+- **Gateway:** Namespace-only firewall executor and [experimental apply coordinator](transactions.md). Coordinator tests use an injected executor; confirmation is not durable and no independent watchdog exists.
+- **IPv4 services:** Read-only Linux NIC inventory and [offline DHCP sessions](dhcp.md). No DHCP listener or WAN DHCP client.
+- **Platform:** [Protobuf status contract](gateway-status.md) without a transport, [read-only Fusuma catalog prototype](console-apps.md), and [offline Incus lifecycle planning](incus.md).
+
+## Remaining roadmap
+
+1. **Safe gateway apply:** run the coordinator with the real namespace executor and prove that an expired, valid change restores forwarding without manually reapplying rules. Add durable confirmation, an independent watchdog, and crash recovery before production apply. Protect router-local INPUT, handle firewall coexistence and IPv6 deliberately, and test loss of real management access.
+2. **Basic IPv4 gateway:** acquire and renew WAN DHCP; manage LAN address, routes, forwarding and NAT; add a LAN DHCP listener with reservations and an explicitly chosen DNS resolver and fallback. Prove reboot behavior and controller-loss continuity.
 3. **Networks and policy:** VLANs and guest isolation, port forwarding and IPv6 addressing/delegation, firewall and DNS. Test cross-network isolation and IPv6 separately; avoid silently leaving IPv6 unfiltered.
 4. **Operations and security:** WireGuard using maintained implementations, traffic metrics and client inventory, backups, audit events, updates and recovery. Later consider multi-WAN, SQM and application identification.
 5. **Platform:** controller API and Fusuma Console for configuration, status and apps; optional Incus and Proxmox backends. Running or stopping an app must not reload the gateway policy, and DNS behavior on app failure must be explicit.
