@@ -2,6 +2,7 @@
 //!
 //! This crate does not modify the host network.
 
+pub mod apps;
 pub mod firewall;
 pub mod inventory;
 

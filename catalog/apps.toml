@@ -1,0 +1,21 @@
+# Descriptive metadata only: no image, executable installer, or trusted version is selected.
+[[apps]]
+id = "adguard-home"
+name = "AdGuard Home"
+architectures = ["x86_64", "aarch64"]
+capabilities = ["dns", "admin-ui", "persistent-storage"]
+
+[[apps.ports]]
+port = 53
+protocol = "tcp"
+purpose = "DNS"
+
+[[apps.ports]]
+port = 53
+protocol = "udp"
+purpose = "DNS"
+
+[[apps.ports]]
+port = 3000
+protocol = "tcp"
+purpose = "initial setup UI"

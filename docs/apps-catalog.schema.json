@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Catalog",
+  "description": "Validated catalog containing descriptive app metadata.",
+  "type": "object",
+  "properties": {
+    "apps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/App"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "apps"
+  ],
+  "$defs": {
+    "App": {
+      "description": "Validated app metadata. It contains no executable install instructions.",
+      "type": "object",
+      "properties": {
+        "architectures": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Architecture"
+          }
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Port"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "architectures",
+        "capabilities",
+        "ports"
+      ]
+    },
+    "Architecture": {
+      "description": "Linux host architecture selected by the operator.",
+      "oneOf": [
+        {
+          "description": "64-bit x86 Linux hosts.",
+          "type": "string",
+          "const": "x86_64"
+        },
+        {
+          "description": "64-bit ARM Linux hosts, including supported Raspberry Pi systems.",
+          "type": "string",
+          "const": "aarch64"
+        }
+      ]
+    },
+    "Port": {
+      "description": "A descriptive app port, not a host binding or firewall rule.",
+      "type": "object",
+      "properties": {
+        "port": {
+          "description": "Numeric transport port.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "protocol": {
+          "description": "Transport protocol.",
+          "$ref": "#/$defs/Protocol"
+        },
+        "purpose": {
+          "description": "Human-readable purpose.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "port",
+        "protocol",
+        "purpose"
+      ]
+    },
+    "Protocol": {
+      "description": "Transport used by an app's requested port.",
+      "oneOf": [
+        {
+          "description": "Reliable TCP.",
+          "type": "string",
+          "const": "tcp"
+        },
+        {
+          "description": "UDP datagrams.",
+          "type": "string",
+          "const": "udp"
+        }
+      ]
+    }
+  }
+}
