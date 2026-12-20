@@ -15,6 +15,13 @@ torii = { path = "../crates/torii" }
 [workspace]
 
 [[bin]]
+name = "dhcp_wire"
+path = "fuzz_targets/dhcp_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "gateway_config"
 path = "fuzz_targets/gateway_config.rs"
 test = false

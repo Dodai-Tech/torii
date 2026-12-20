@@ -4,6 +4,7 @@
 
 pub mod apps;
 pub mod dhcp;
+pub mod dhcp_wire;
 pub mod firewall;
 pub mod incus;
 pub mod inventory;
