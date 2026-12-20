@@ -1,28 +1,35 @@
 //! Offline interaction prototype for the future Fusuma Apps page.
 //!
-//! This is an example, not a graphical console or an installer. All data below
-//! is invented for illustration; no catalog, network or host is consulted.
+//! This is an example, not a graphical console or installer. The target below
+//! is illustrative and is never discovered, contacted, or changed.
 
 mod model;
 
-use model::{App, Page, State};
+use model::{Page, State};
+use torii::apps::{Architecture, InstallRequest, load_catalog, plan_install};
 
-fn main() {
+fn main() -> Result<(), String> {
+    let catalog = load_catalog(None, None)?;
     let mut state = State::default();
-    // Illustrative data, not a verified or installable catalog entry.
-    state.loaded(vec![App {
-        id: "adguard-home".into(),
-        name: "AdGuard Home".into(),
-        summary: "DNS filtering".into(),
-    }]);
+    state.loaded(&catalog);
     println!("{}", state.render());
-    state.select("adguard-home");
+
+    let request = InstallRequest {
+        app_id: "adguard-home".into(),
+        host: "sample-pi".into(),
+        architecture: Architecture::Aarch64,
+        network: "sample-lan".into(),
+    };
+    state.select(&request.app_id);
     println!("{}", state.render());
-    state.show_preview("AdGuard Home on a selected Linux host".into());
+    let plan = plan_install(&catalog, &request)?;
+    if !state.show_preview(plan) {
+        return Err("preview did not match selected app".into());
+    }
     println!("{}", state.render());
-    // The example never sends a create, install, or DNS-change request.
     assert!(matches!(state.page(), Page::Preview { .. }));
     state.back();
     state.failed("Demonstration: catalog unavailable".into());
     println!("{}", state.render());
+    Ok(())
 }
