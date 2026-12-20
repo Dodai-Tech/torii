@@ -5,6 +5,9 @@ export const INCUS_VERSION = "6.0.0-1ubuntu0.3"
 export const ADGUARD_VERSION = "v1.0.2"
 # GitHub release asset digest, published by AdGuard at the v1.0.2 release API.
 export const ADGUARD_SHA256 = "65272303eebdbf85f12a752e3c6e779c2761aa77f98ee03f9ff20134314fec2c"
+# Exact Debian 12 amd64 container image used by successful run 50649297595.
+# The upstream image stream may expire old fingerprints; update deliberately.
+export const IMAGE_FINGERPRINT = "223ea0c5c173ea8457565b3251f2df0152b1d39307d7a27167e4bc6ba5b550ea"
 export const BRIDGE_ADDRESS = "10.247.83.1"
 export const APP_ADDRESS = "10.247.83.10"
 
@@ -17,6 +20,7 @@ export def guard [vars: record, os: string]: nothing -> bool {
         ($vars.GITHUB_EVENT_NAME? == "workflow_dispatch") and
         ($vars.RUNNER_ENVIRONMENT? == "github-hosted") and
         ($vars.RUNNER_OS? == "Linux") and
+        ($vars.RUNNER_ARCH? == "X64") and
         (($vars.GITHUB_RUN_ID? | default "") =~ '^\d+$') and
         (($vars.GITHUB_RUN_ATTEMPT? | default "") =~ '^\d+$')
     )
@@ -34,6 +38,13 @@ export def fingerprint [info: string]: nothing -> string {
     let matches = ($info | lines | where {|line| $line =~ '^Fingerprint:\s+[a-f0-9]{64}\s*$' })
     if ($matches | length) != 1 { error make {msg: "remote did not return one full image fingerprint"} }
     $matches.0 | split words | last
+}
+
+# Check the remote's full fingerprint against the reviewed pin, not an alias.
+export def pinned_fingerprint [info: string]: nothing -> string {
+    let actual = fingerprint $info
+    if $actual != $IMAGE_FINGERPRINT { error make {msg: "remote image fingerprint differs from pinned image"} }
+    $actual
 }
 
 export def digest_matches [actual: string]: nothing -> bool {
@@ -99,9 +110,9 @@ def lab [name: string, temp: string] {
     ^sudo -n incus admin init --minimal
     let instances = (^sudo -n incus list --format=json | from json)
     if not ($instances | is-empty) { error make {msg: "Incus is not empty; refusing to run"} }
-    # Resolve exactly once; Incus verifies image content against this fingerprint.
-    let image = fingerprint (^sudo -n incus image info images:debian/12)
-    print -e $"Resolved Debian image fingerprint from images.linuxcontainers.org: ($image)"
+    # Use only the reviewed full fingerprint. A missing image fails closed.
+    let image = pinned_fingerprint (^sudo -n incus image info $"images:($IMAGE_FINGERPRINT)")
+    print -e $"Pinned Debian image fingerprint from images.linuxcontainers.org: ($image)"
     ^sudo -n incus image copy $"images:($image)" local:
     let bridge = $"t($env.GITHUB_RUN_ID | str substring 0..7)($env.GITHUB_RUN_ATTEMPT)"
     if ($bridge | str length) > 15 { error make {msg: "bridge name too long"} }
@@ -167,7 +178,7 @@ def cleanup_resource [kind: string, name: string]: nothing -> bool {
 }
 
 def main [] {
-    if not (guard $env $nu.os-info.name) { error make {msg: "refusing: manual GitHub-hosted Linux runner required"} }
+    if not (guard $env $nu.os-info.name) { error make {msg: "refusing: manual GitHub-hosted x86_64 Linux runner required"} }
     let name = instance_name $env.GITHUB_RUN_ID $env.GITHUB_RUN_ATTEMPT
     # Do not initialize an existing Incus installation or touch a host-managed daemon.
     let installed = (do { ^which incus } | complete)

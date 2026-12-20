@@ -1,19 +1,20 @@
 #!/usr/bin/env nu
 use std/assert
 use runner.nu *
-use ../ci/incus_lab.nu [guard instance_name fingerprint digest_matches unprivileged_uid_map contains_resource ADGUARD_SHA256]
+use ../ci/incus_lab.nu [guard instance_name fingerprint pinned_fingerprint digest_matches unprivileged_uid_map contains_resource ADGUARD_SHA256 IMAGE_FINGERPRINT]
 
 def valid_runner [] {
-    {GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_dispatch", RUNNER_ENVIRONMENT: "github-hosted", RUNNER_OS: "Linux", GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "1"}
+    {GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_dispatch", RUNNER_ENVIRONMENT: "github-hosted", RUNNER_OS: "Linux", RUNNER_ARCH: "X64", GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "1"}
 }
 
 def "test guard: only manual GitHub Linux host" [] {
     let good = valid_runner
     assert (guard $good linux)
     assert not (guard $good macos)
-    for change in [{GITHUB_EVENT_NAME: "push"} {RUNNER_ENVIRONMENT: "self-hosted"} {GITHUB_ACTIONS: "false"} {RUNNER_OS: "macOS"} {GITHUB_RUN_ID: "bad"} {GITHUB_RUN_ATTEMPT: "1;rm"}] {
+    for change in [{GITHUB_EVENT_NAME: "push"} {RUNNER_ENVIRONMENT: "self-hosted"} {GITHUB_ACTIONS: "false"} {RUNNER_OS: "macOS"} {RUNNER_ARCH: "ARM64"} {RUNNER_ARCH: ""} {GITHUB_RUN_ID: "bad"} {GITHUB_RUN_ATTEMPT: "1;rm"}] {
         assert not (guard ($good | merge $change) linux)
     }
+    assert not (guard ($good | reject RUNNER_ARCH) linux)
     assert not (guard {} linux)
 }
 
@@ -37,6 +38,13 @@ def "test fingerprint: only one complete fingerprint" [] {
         assert ((try { fingerprint $bad; false } catch { true }))
     }
     assert ((try { fingerprint $"Fingerprint: ($value)\nFingerprint: ($value)"; false } catch { true }))
+}
+
+def "test image pin: accepts only reviewed fingerprint" [] {
+    assert equal (pinned_fingerprint $"Fingerprint: ($IMAGE_FINGERPRINT)\n") $IMAGE_FINGERPRINT
+    let other = ('a' | fill -w 64 -c 'a')
+    assert ((try { pinned_fingerprint $"Fingerprint: ($other)\n"; false } catch { true }))
+    assert ((try { pinned_fingerprint ""; false } catch { true }))
 }
 
 def "test uid map: rejects privileged or malformed containers" [] {
