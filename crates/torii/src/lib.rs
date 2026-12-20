@@ -3,6 +3,7 @@
 //! This crate does not modify the host network.
 
 pub mod apps;
+pub mod coordinator;
 pub mod dhcp;
 pub mod dhcp_wire;
 pub mod firewall;
