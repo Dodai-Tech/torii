@@ -89,7 +89,10 @@ def 'main hosted' [] {
     let root = ($script | path dirname | path join .. .. | path expand)
     cd $root
     ^cargo build --locked
+    ^cargo build --locked --example lab_firewall
     ^sudo $nu.current-exe $script --disposable-vm
+    let executor = ($root | path join target debug examples lab_firewall)
+    ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $executor --disposable-ci-vm
 }
 
 def main [--disposable-vm, --torii: path] {
