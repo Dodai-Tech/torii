@@ -27,6 +27,7 @@ The file requires distinct WAN and LAN interface names, WAN IPv4 DHCP, a LAN IPv
 
 - **Now:** offline validation, deterministic intent and nftables previews, and read-only Linux interface inventory.
 - **Next:** validate nftables behavior in an isolated Linux VM, then build safe Linux apply and rollback.
+- **Apps foundation:** an offline [Incus request draft](docs/incus.md); an offline app catalog and console example are in development. No container or app can be installed or applied by Torii yet.
 - **Future:** controller, Fusuma Console, and Proxmox LXC packaging for the controller.
 - **Future:** bootable appliance images and installer. See [deployment targets](docs/deployment.md) for ARM64 Raspberry Pi and x86-64 laptops, PCs, and servers.
 
