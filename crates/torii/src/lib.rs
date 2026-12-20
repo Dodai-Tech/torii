@@ -1,6 +1,9 @@
-//! Offline parsing, validation and planning for Torii gateway configuration.
+//! Offline gateway planning and read-only Linux interface inventory.
 //!
-//! This crate does not inspect or modify the host network.
+//! This crate does not modify the host network.
+
+pub mod firewall;
+pub mod inventory;
 
 use std::net::Ipv4Addr;
 

@@ -5,7 +5,7 @@
 
 A Rust-native network gateway and controller for your own hardware.
 
-**Early prototype:** Torii currently validates a small gateway configuration and prints an offline plan. It does not configure interfaces, forward traffic, enforce a firewall, provide DHCP, or operate as a router. Do not rely on it for network security.
+**Early prototype:** Torii validates gateway configuration, previews an IPv4 firewall policy, and lists local Linux interfaces. It does not configure interfaces, forward traffic, enforce a firewall, provide DHCP, or operate as a router. Do not rely on it for network security.
 
 ## Install and use
 
@@ -15,19 +15,20 @@ Build from a checkout with Rust 1.90 or later:
 cargo build --release
 ./target/release/torii validate examples/gateway.toml
 ./target/release/torii plan examples/gateway.toml
+./target/release/torii firewall-preview examples/gateway.toml
+./target/release/torii interfaces   # Linux only
 ```
 
-The commands read only the named file, require no elevated privileges, and make no network or system changes. A valid plan expresses **intent**, not the host's current state and not an enforced rule. Invalid configuration or file errors exit nonzero; invalid command syntax exits 2.
+The first three commands read only the named file; `interfaces` reads local Linux sysfs. None requires elevated privileges or changes network settings. A valid plan expresses **intent**, not an enforced rule. The nftables output is a preview for a fresh isolated IPv4 ruleset: its default-drop forward chain can affect unrelated IPv4 forwarding, and it does not protect router-local services or manage IPv6. Do not apply it to a live host. Invalid configuration or read errors exit nonzero; invalid command syntax exits 2.
 
 The file requires distinct WAN and LAN interface names, WAN IPv4 DHCP, a LAN IPv4 host address and prefix, and explicit `wan_ingress = "deny"`. Unknown fields are rejected. See [configuration](docs/configuration.md) and [the example](examples/gateway.toml).
 
 ## Roadmap
 
-- **Now:** offline validation and deterministic intent plan.
-- **Future:** safe Linux apply/reconciliation with transactional rollback and firewall enforcement.
-- **Future:** integration tests and deployment in an isolated Linux VM.
-- **Future:** controller/dashboard and Proxmox LXC controller packaging.
-- **Future:** bootable appliance images and installer.
+- **Now:** offline validation, deterministic intent and nftables previews, and read-only Linux interface inventory.
+- **Next:** validate nftables behavior in an isolated Linux VM, then build safe Linux apply and rollback.
+- **Future:** controller, Fusuma Console, and Proxmox LXC packaging for the controller.
+- **Future:** bootable appliance images and installer. See [deployment targets](docs/deployment.md) for ARM64 Raspberry Pi and x86-64 laptops, PCs, and servers.
 
 ## Development
 

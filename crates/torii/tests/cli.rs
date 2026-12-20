@@ -51,6 +51,59 @@ fn invalid_document_fails_without_a_plan() {
 }
 
 #[test]
+fn previews_firewall_without_applying_it() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/gateway.toml");
+    let output = bin()
+        .args(["firewall-preview", path])
+        .output()
+        .expect("run preview");
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("# Preview only: no changes have been applied.\n"));
+    assert!(text.contains("table ip torii_gateway"));
+    assert!(text.contains("policy drop;"));
+    let failure = bin()
+        .args(["firewall-preview", "missing-file.toml"])
+        .output()
+        .expect("run invalid preview");
+    assert!(!failure.status.success());
+    assert!(failure.stdout.is_empty());
+}
+
+#[test]
+fn interfaces_rejects_extra_arguments() {
+    let output = bin()
+        .args(["interfaces", "extra"])
+        .output()
+        .expect("run interfaces");
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn interfaces_reports_unsupported_operating_system() {
+    let output = bin().arg("interfaces").output().expect("run interfaces");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires Linux sysfs"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interfaces_reads_local_sysfs_when_available() {
+    if std::fs::read_dir("/sys/class/net").is_err() {
+        return;
+    }
+    let output = bin().arg("interfaces").output().expect("run interfaces");
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .all(|line| line.starts_with('"') && line.contains(" index="))
+    );
+}
+
+#[test]
 fn version_matches() {
     let output = bin().arg("--version").output().expect("run");
     assert_eq!(

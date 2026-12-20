@@ -1,6 +1,6 @@
 # Deployment targets and verification
 
-Torii is an **offline configuration prototype**, not a router or controller yet. It does not configure interfaces, forward packets, provide DHCP, or enforce firewall rules. A successful build or preview does not protect a network. Keep an existing router in service; do not expose this prototype to the Internet or install it as a gateway.
+Torii is a **configuration preview and read-only inventory prototype**, not a router or controller yet. It does not configure interfaces, forward packets, provide DHCP, or enforce firewall rules. A successful build or preview does not protect a network. Keep an existing router in service; do not expose this prototype to the Internet or install it as a gateway.
 
 ## Target hardware and roles
 
@@ -15,13 +15,15 @@ A single physical NIC can be split with VLAN-aware hardware, but that is a later
 
 ## Build and preview on Linux
 
-Use a trusted checkout on an x86-64 or ARM64 Linux system with Rust 1.90 or later. These commands build and run only the offline CLI; they do not need elevated privileges or change system networking:
+Use a trusted checkout on an x86-64 or ARM64 Linux system with Rust 1.90 or later. These commands build and run the preview and read-only inventory CLI; they do not need elevated privileges or change system networking:
 
 ```text
 cargo build --release --locked
 ./target/release/torii --version
 ./target/release/torii validate examples/gateway.toml
 ./target/release/torii plan examples/gateway.toml
+./target/release/torii firewall-preview examples/gateway.toml
+./target/release/torii interfaces
 ```
 
 A valid plan is **intent**, not the host's current state or an applied policy. See [configuration.md](configuration.md). A successful native run verifies only the commands exercised, not routing or hardware support. No prebuilt release, installer, service or bootable image is promised by this document.
@@ -35,7 +37,7 @@ nu scripts/ci/build_release.nu x86_64-unknown-linux-musl --zig
 nu scripts/ci/build_release.nu aarch64-unknown-linux-musl --zig
 ```
 
-The output binaries are `target/<target>/release/torii`. Nushell and Zig are build tools, not runtime dependencies of the resulting binary. To smoke-test a build, copy the matching binary and the example configuration to an **isolated matching Linux machine**, then run `torii --version`, `torii validate gateway.toml` and `torii plan gateway.toml` as an ordinary user. Do not execute an ARM binary on x86-64 without an appropriate emulator, and do not infer working routing from this smoke test.
+The output binaries are `target/<target>/release/torii`. Nushell and Zig are build tools, not runtime dependencies of the resulting binary. To smoke-test a build, copy the matching binary and the example configuration to an **isolated matching Linux machine**, then run the commands above as an ordinary user (using the copied paths). Do not execute an ARM binary on x86-64 without an appropriate emulator, and do not infer working routing from this smoke test.
 
 At commit `724d6ba`, both commands succeeded on an Apple Silicon macOS development host with cached dependencies; `file` identified each output as a statically linked 64-bit ELF for its target architecture. The initial combined run timed out during ARM64 linking; the ARM64 command succeeded when rerun separately. Neither binary was executed on Linux or a Raspberry Pi, and no CI release was verified by those local builds.
 
