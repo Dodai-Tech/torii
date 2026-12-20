@@ -17,7 +17,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !proof.check_rejected || !proof.apply_rejected || !proof.table_unchanged {
         return Err(io::Error::other(format!("atomic rejection test failed: {proof:?}")).into());
     }
+    lab.verify_valid_restoration()?;
     lab.close()?;
     println!("lab_firewall=passed");
+    println!("lab_valid_candidate_restoration=passed");
     Ok(())
 }

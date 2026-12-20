@@ -113,6 +113,45 @@ impl LabFirewall {
         }
     }
 
+    /// Exercise a valid disruptive candidate and explicit restoration in a fixed fixture.
+    ///
+    /// Creates two disposable peer namespaces owned by this lab. A LAN-to-WAN
+    /// ping must succeed, fail after a valid subnet change, and succeed after
+    /// restoring the original config; the local gateway IP remains reachable.
+    /// No watchdog, recovery journal, or management service is involved.
+    ///
+    /// # Errors
+    /// Returns an error if fixture setup, a probe, application, or cleanup fails.
+    pub fn verify_valid_restoration(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let namespace = self.namespace.as_deref().ok_or_else(closed)?.to_owned();
+            linux::verify_namespace(&namespace)?;
+            let fixture = linux::Fixture::create(&namespace)?;
+            let known_text = include_str!("../../../examples/gateway.toml");
+            let candidate_text = known_text.replace("192.168.10.1", "192.168.11.1");
+            let known = crate::parse_config(known_text).map_err(io::Error::other)?;
+            let candidate = crate::parse_config(&candidate_text).map_err(io::Error::other)?;
+            let result = (|| {
+                self.apply(&known)?;
+                fixture.probe_gateway()?;
+                fixture.probe_forwarding(true)?;
+                self.apply(&candidate)?;
+                fixture.probe_gateway()?;
+                fixture.probe_forwarding(false)?;
+                self.apply(&known)?;
+                fixture.probe_gateway()?;
+                fixture.probe_forwarding(true)
+            })();
+            let cleanup = fixture.close();
+            result.and(cleanup)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "requires Linux"))
+        }
+    }
+
     /// Remove the owned namespace. Errors are surfaced to the caller.
     ///
     /// # Errors
@@ -248,6 +287,132 @@ mod linux {
         Ok(())
     }
 
+    /// Fixed topology only: peers cannot be provided by callers.
+    pub(super) struct Fixture {
+        lan: Option<String>,
+        wan: Option<String>,
+    }
+
+    impl Fixture {
+        pub(super) fn create(gateway: &str) -> io::Result<Self> {
+            let mut fixture = Self {
+                lan: None,
+                wan: None,
+            };
+            let lan = format!("{gateway}-lan");
+            let wan = format!("{gateway}-wan");
+            run(IP, &["netns", "add", &lan], "")?;
+            fixture.lan = Some(lan.clone());
+            run(IP, &["netns", "add", &wan], "")?;
+            fixture.wan = Some(wan.clone());
+            for ns in [gateway, lan.as_str(), wan.as_str()] {
+                run(IP, &["-n", ns, "link", "set", "lo", "up"], "")?;
+            }
+            for args in [
+                vec![
+                    "-n", gateway, "link", "add", "eth1", "type", "veth", "peer", "name", "lc",
+                ],
+                vec!["-n", gateway, "link", "set", "lc", "netns", &lan],
+                vec![
+                    "-n", gateway, "link", "add", "eth0", "type", "veth", "peer", "name", "wc",
+                ],
+                vec!["-n", gateway, "link", "set", "wc", "netns", &wan],
+                vec![
+                    "-n",
+                    gateway,
+                    "addr",
+                    "add",
+                    "192.168.10.1/24",
+                    "dev",
+                    "eth1",
+                ],
+                vec!["-n", gateway, "addr", "add", "198.18.0.1/24", "dev", "eth0"],
+                vec!["-n", &lan, "addr", "add", "192.168.10.2/24", "dev", "lc"],
+                vec!["-n", &wan, "addr", "add", "198.18.0.2/24", "dev", "wc"],
+                vec!["-n", gateway, "link", "set", "eth1", "up"],
+                vec!["-n", gateway, "link", "set", "eth0", "up"],
+                vec!["-n", &lan, "link", "set", "lc", "up"],
+                vec!["-n", &wan, "link", "set", "wc", "up"],
+                vec!["-n", &lan, "route", "add", "default", "via", "192.168.10.1"],
+                vec![
+                    "netns",
+                    "exec",
+                    gateway,
+                    "/usr/sbin/sysctl",
+                    "-q",
+                    "-w",
+                    "net.ipv4.ip_forward=1",
+                ],
+            ] {
+                run(IP, &args, "")?;
+            }
+            Ok(fixture)
+        }
+
+        pub(super) fn probe_gateway(&self) -> io::Result<()> {
+            self.ping("192.168.10.1", true)
+        }
+
+        pub(super) fn probe_forwarding(&self, expected: bool) -> io::Result<()> {
+            self.ping("198.18.0.2", expected)
+        }
+
+        fn ping(&self, address: &str, expected: bool) -> io::Result<()> {
+            let lan = self.lan.as_deref().ok_or_else(super::closed)?;
+            let status = Command::new(IP)
+                .args([
+                    "netns",
+                    "exec",
+                    lan,
+                    "/usr/bin/ping",
+                    "-n",
+                    "-c",
+                    "1",
+                    "-W",
+                    "2",
+                    address,
+                ])
+                .env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            if status.code() == Some(if expected { 0 } else { 1 }) {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "unexpected ping result for {address}: {status}"
+                )))
+            }
+        }
+
+        pub(super) fn close(mut self) -> io::Result<()> {
+            let mut first_error = None;
+            for peer in [&mut self.wan, &mut self.lan] {
+                if let Some(name) = peer.as_deref() {
+                    match remove(name) {
+                        Ok(()) => *peer = None,
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for name in [&self.wan, &self.lan].into_iter().flatten() {
+                let _ = remove(name);
+            }
+        }
+    }
+
     pub(super) fn nft(name: &str, args: &[&str], input: &str) -> io::Result<String> {
         let mut command = vec!["netns", "exec", name, NFT];
         command.extend_from_slice(args);
@@ -288,6 +453,21 @@ mod linux {
 mod tests {
     use super::{TableState, apply_batch, expected_rejection, replacement};
     use std::io;
+
+    #[test]
+    fn restoration_fixture_candidate_is_valid_and_changes_forwarding_subnet()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = include_str!("../../../examples/gateway.toml");
+        let original = crate::parse_config(source)?;
+        let candidate = crate::parse_config(&source.replace("192.168.10.1", "192.168.11.1"))?;
+        let initial_rules = crate::firewall::render(&original)?;
+        let candidate_rules = crate::firewall::render(&candidate)?;
+        assert!(initial_rules.contains("ip saddr 192.168.10.0/24"));
+        assert!(candidate_rules.contains("ip saddr 192.168.11.0/24"));
+        assert!(initial_rules.contains("iifname \"eth1\" oifname \"eth0\""));
+        assert!(candidate_rules.contains("iifname \"eth1\" oifname \"eth0\""));
+        Ok(())
+    }
 
     #[test]
     fn first_and_replacement_are_limited_to_owned_table() {
