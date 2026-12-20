@@ -1,4 +1,4 @@
-name: Incus AdGuard lab
+name: Linux router and Incus labs
 
 # Disposable GitHub-hosted VM only; never scheduled, PR-triggered, or self-hosted.
 on:
@@ -20,3 +20,16 @@ jobs:
           version: "0.116.1"
       - name: Run disposable Incus AdGuard smoke lab
         run: nu scripts/ci/incus_lab.nu
+
+  forwarding-lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Run disposable IPv4 forwarding lab
+        run: nu scripts/ci/forwarding_lab.nu hosted

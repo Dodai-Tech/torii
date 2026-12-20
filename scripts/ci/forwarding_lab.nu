@@ -47,6 +47,17 @@ def checked [args: list<string>] {
     $r.stdout
 }
 
+def 'main hosted' [] {
+    if ($env.GITHUB_ACTIONS? != 'true') or ($env.RUNNER_ENVIRONMENT? != 'github-hosted') or ($env.GITHUB_EVENT_NAME? != 'workflow_dispatch') or ($nu.os-info.name != 'linux') {
+        error make {msg: 'hosted forwarding lab requires a manually triggered disposable GitHub Linux VM'}
+    }
+    let script = $env.CURRENT_FILE
+    let root = ($script | path dirname | path join .. .. | path expand)
+    cd $root
+    ^cargo build --locked
+    ^sudo $nu.current-exe $script --disposable-vm
+}
+
 def main [--disposable-vm, --torii: path] {
     # Check before Torii, ip, sysctl, nft or creation of any namespace.
     let uid = if $disposable_vm and $nu.os-info.name == 'linux' { (^id -u | str trim) } else { '' }
