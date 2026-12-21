@@ -18,11 +18,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(io::Error::other(format!("atomic rejection test failed: {proof:?}")).into());
     }
     lab.verify_valid_restoration()?;
-    #[cfg(target_os = "linux")]
-    deadline::run(&mut lab, source)?;
     lab.close()?;
     println!("lab_firewall=passed");
     println!("lab_valid_candidate_restoration=passed");
+
+    #[cfg(target_os = "linux")]
+    {
+        // Each fixture configures gateway-side interfaces and addresses.
+        let mut lab = torii::lab_firewall::LabFirewall::create(true)?;
+        deadline::run(&mut lab, source)?;
+        lab.close()?;
+    }
     println!("lab_coordinator_timeout_restoration=passed");
     Ok(())
 }
