@@ -79,6 +79,55 @@ impl LabFirewall {
         }
     }
 
+    /// Read the owned table for lab-only before/after comparisons.
+    ///
+    /// # Errors
+    /// Returns an error if no table has been applied or it cannot be inspected.
+    pub fn table_snapshot(&self) -> io::Result<String> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.state != TableState::Applied {
+                return Err(io::Error::other("apply a table before inspecting it"));
+            }
+            let namespace = self.namespace.as_deref().ok_or_else(closed)?;
+            linux::verify_namespace(namespace)?;
+            linux::nft(namespace, &["list", "table", "ip", "torii_gateway"], "")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "requires Linux"))
+        }
+    }
+
+    /// Run an experiment with a fixed, disconnected LAN/WAN peer topology.
+    ///
+    /// The callback has no access to the namespace names or arbitrary commands.
+    /// The topology is removed on return or error, with a best-effort drop fallback.
+    ///
+    /// # Errors
+    /// Returns an error if topology setup, the callback, or cleanup fails.
+    pub fn with_fixture(
+        &mut self,
+        test: impl FnOnce(&mut Self, &LabProbes) -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let namespace = self.namespace.as_deref().ok_or_else(closed)?;
+            linux::verify_namespace(namespace)?;
+            let probes = LabProbes {
+                fixture: linux::Fixture::create(namespace)?,
+            };
+            let result = test(self, &probes);
+            let cleanup = probes.fixture.close();
+            combine_results(result, cleanup)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = test;
+            Err(io::Error::new(io::ErrorKind::Unsupported, "requires Linux"))
+        }
+    }
+
     /// Verify a deliberately invalid batch is rejected without changing the table.
     ///
     /// This is a lab self-test, not a general arbitrary-rules interface. No other
@@ -125,26 +174,21 @@ impl LabFirewall {
     pub fn verify_valid_restoration(&mut self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
-            let namespace = self.namespace.as_deref().ok_or_else(closed)?.to_owned();
-            linux::verify_namespace(&namespace)?;
-            let fixture = linux::Fixture::create(&namespace)?;
             let known_text = include_str!("../assets/gateway.toml");
             let candidate_text = known_text.replace("192.168.10.1", "192.168.11.1");
             let known = crate::parse_config(known_text).map_err(io::Error::other)?;
             let candidate = crate::parse_config(&candidate_text).map_err(io::Error::other)?;
-            let result = (|| {
-                self.apply(&known)?;
-                fixture.probe_gateway()?;
-                fixture.probe_forwarding(true)?;
-                self.apply(&candidate)?;
-                fixture.probe_gateway()?;
-                fixture.probe_forwarding(false)?;
-                self.apply(&known)?;
-                fixture.probe_gateway()?;
-                fixture.probe_forwarding(true)
-            })();
-            let cleanup = fixture.close();
-            result.and(cleanup)
+            self.with_fixture(|lab, probes| {
+                lab.apply(&known)?;
+                probes.gateway()?;
+                probes.forwarding(true)?;
+                lab.apply(&candidate)?;
+                probes.gateway()?;
+                probes.forwarding(false)?;
+                lab.apply(&known)?;
+                probes.gateway()?;
+                probes.forwarding(true)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -170,6 +214,72 @@ impl LabFirewall {
             let _ = &mut self;
             Err(io::Error::new(io::ErrorKind::Unsupported, "requires Linux"))
         }
+    }
+}
+
+/// Fixed ICMP probes for the disconnected lab topology; not a management check.
+#[derive(Debug)]
+pub struct LabProbes {
+    #[cfg(target_os = "linux")]
+    fixture: linux::Fixture,
+}
+
+impl LabProbes {
+    /// Check LAN and WAN peers can reach their gateway IPs.
+    ///
+    /// # Errors
+    /// Returns an error if either local gateway sentinel is unreachable.
+    pub fn gateway(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.fixture.probe_gateway()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "requires Linux"))
+        }
+    }
+
+    /// Require the LAN-to-WAN ICMP roundtrip to match `expected`.
+    ///
+    /// # Errors
+    /// Returns an error on unexpected probe results or execution failures.
+    pub fn forwarding(&self, expected: bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.fixture.probe_forwarding(expected)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = expected;
+            Err(io::Error::new(io::ErrorKind::Unsupported, "requires Linux"))
+        }
+    }
+
+    /// Check that an unsolicited WAN-to-LAN probe is denied with a return route.
+    ///
+    /// # Errors
+    /// Returns an error on unexpected probe results, route setup, or cleanup.
+    pub fn wan_denied(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.fixture.probe_wan_denied()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "requires Linux"))
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn combine_results(result: io::Result<()>, cleanup: io::Result<()>) -> io::Result<()> {
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => Err(io::Error::other(format!(
+            "lab failed: {error}; cleanup failed: {cleanup}"
+        ))),
     }
 }
 
@@ -288,6 +398,7 @@ mod linux {
     }
 
     /// Fixed topology only: peers cannot be provided by callers.
+    #[derive(Debug)]
     pub(super) struct Fixture {
         lan: Option<String>,
         wan: Option<String>,
@@ -350,20 +461,52 @@ mod linux {
         }
 
         pub(super) fn probe_gateway(&self) -> io::Result<()> {
-            self.ping("192.168.10.1", true)
+            let lan = self.lan.as_deref().ok_or_else(super::closed)?;
+            let wan = self.wan.as_deref().ok_or_else(super::closed)?;
+            Self::ping(lan, "192.168.10.1", true)?;
+            Self::ping(wan, "198.18.0.1", true)
         }
 
         pub(super) fn probe_forwarding(&self, expected: bool) -> io::Result<()> {
-            self.ping("198.18.0.2", expected)
+            let lan = self.lan.as_deref().ok_or_else(super::closed)?;
+            Self::ping(lan, "198.18.0.2", expected)
         }
 
-        fn ping(&self, address: &str, expected: bool) -> io::Result<()> {
-            let lan = self.lan.as_deref().ok_or_else(super::closed)?;
+        pub(super) fn probe_wan_denied(&self) -> io::Result<()> {
+            let wan = self.wan.as_deref().ok_or_else(super::closed)?;
+            let args = [
+                "-n",
+                wan,
+                "route",
+                "add",
+                "192.168.10.0/24",
+                "via",
+                "198.18.0.1",
+            ];
+            run(IP, &args, "")?;
+            let probe = Self::ping(wan, "192.168.10.2", false);
+            let cleanup = run(
+                IP,
+                &[
+                    "-n",
+                    wan,
+                    "route",
+                    "del",
+                    "192.168.10.0/24",
+                    "via",
+                    "198.18.0.1",
+                ],
+                "",
+            );
+            super::combine_results(probe, cleanup.map(|_| ()))
+        }
+
+        fn ping(namespace: &str, address: &str, expected: bool) -> io::Result<()> {
             let status = Command::new(IP)
                 .args([
                     "netns",
                     "exec",
-                    lan,
+                    namespace,
                     "/usr/bin/ping",
                     "-n",
                     "-c",
@@ -451,8 +594,22 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
-    use super::{TableState, apply_batch, expected_rejection, replacement};
+    use super::{TableState, apply_batch, combine_results, expected_rejection, replacement};
     use std::io;
+
+    #[test]
+    fn fixture_cleanup_failure_is_reported_even_when_probe_fails() {
+        let error = combine_results(
+            Err(io::Error::other("probe failure")),
+            Err(io::Error::other("cleanup failure")),
+        )
+        .expect_err("both failures must be surfaced");
+        assert!(error.to_string().contains("probe failure"));
+        assert!(error.to_string().contains("cleanup failure"));
+        assert!(combine_results(Ok(()), Ok(())).is_ok());
+        assert!(combine_results(Ok(()), Err(io::Error::other("cleanup"))).is_err());
+        assert!(combine_results(Err(io::Error::other("probe")), Ok(())).is_err());
+    }
 
     #[test]
     fn restoration_fixture_candidate_is_valid_and_changes_forwarding_subnet()

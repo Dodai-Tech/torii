@@ -26,7 +26,7 @@ The file requires distinct WAN and LAN interface names, WAN IPv4 DHCP, a LAN IPv
 ## Roadmap
 
 - **Now:** offline validation, deterministic intent and nftables previews, and read-only Linux interface inventory.
-- **Router foundation:** [IPv4 forwarding lab and roadmap](docs/router-roadmap.md), an [experimental apply/rollback coordinator](docs/transactions.md), [offline DHCP sessions](docs/dhcp.md), and [Protobuf gateway status](docs/gateway-status.md). The [Linux lab](docs/lab-firewall.md) exercises explicit restoration; production apply, durable confirmation, and a DHCP listener are not available.
+- **Router foundation:** [IPv4 forwarding lab and roadmap](docs/router-roadmap.md), an [experimental apply/rollback coordinator](docs/transactions.md), [offline DHCP sessions](docs/dhcp.md), and [Protobuf gateway status](docs/gateway-status.md). The [Linux lab](docs/lab-firewall.md) exercises explicit restoration; its new coordinator-driven expiry phase awaits a hosted run. Production apply, durable confirmation, and a DHCP listener are not available.
 - **Apps foundation:** a declarative [app catalog](docs/apps-catalog.md), an [offline Incus lifecycle plan](docs/incus.md), and a [read-only Fusuma desktop prototype](docs/console-apps.md). Torii cannot install containers or change DNS yet.
 - **Future:** controller, Fusuma Console, and Proxmox LXC packaging for the controller.
 - **Future:** bootable appliance images and installer. See [deployment targets](docs/deployment.md) for ARM64 Raspberry Pi and x86-64 laptops, PCs, and servers.

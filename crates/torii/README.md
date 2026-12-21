@@ -3,7 +3,7 @@
 Rust gateway configuration validation, offline firewall preview, and read-only Linux interface inventory. See the [workspace README](../../README.md) and [configuration reference](../../docs/configuration.md).
 
 - [Incus lifecycle plan and request draft](../../docs/incus.md): offline; does not contact Incus or install apps.
-- [Transaction and recovery](../../docs/transactions.md): offline rollback model and journal; not connected to an executor.
+- [Transaction and recovery](../../docs/transactions.md): experimental coordinator, rollback model and journal; connected to the namespace-only executor in a lab example, not production apply.
 - [Firewall executor](../../docs/lab-firewall.md): writes only in a namespace it creates on a disposable GitHub-hosted Linux VM. Normal CLI commands make no network changes.
 - [DHCPv4](../../docs/dhcp.md): offline lease allocator and bounded wire codec; no listener or lease issuance.
 - [Development](../../docs/development.md): tests, security tooling, fuzzing, and bounded IPv4 subnet proofs.
