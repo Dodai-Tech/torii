@@ -22,7 +22,8 @@ export const BINS = [[crate bin]; ["torii" "torii"]]
 export const SIZE_BUDGET_KB = {default: 8192}
 
 # Crates published to crates.io, dependencies first.
-export const PUBLISH = ["torii"]
+# Binary releases only until crates.io names and ownership are settled.
+export const PUBLISH = []
 
 # System packages (apt) every Linux job that compiles installs first, e.g. the
 # headers a GUI toolkit links against: ["libxkbcommon-dev"].
@@ -98,6 +99,7 @@ export def bin_crates [target?: string]: nothing -> list<string> {
 def "main matrix" [] {
     let m = if $WINDOWS { release_matrix $LINUX } else { release_matrix $LINUX --no-windows }
     print $"matrix=({include: $m} | to json --raw)"
+    print $"crates_io=($PUBLISH | str join ',')"
 }
 
 # `auto_release=true|false` for $GITHUB_OUTPUT.

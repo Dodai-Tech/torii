@@ -21,6 +21,13 @@ def "test project: every binary is a bin target of its crate" [] {
     }
 }
 
+def "test project: workspace crates are not published to registries" [] {
+    assert equal $PUBLISH []
+    for p in (packages) {
+        assert equal $p.publish [] $"($p.name) opts out of registry publishing"
+    }
+}
+
 def "test project: every published crate is publishable and listed after its path dependencies" [] {
     let pkgs = packages
     for i in 0..<($PUBLISH | length) {

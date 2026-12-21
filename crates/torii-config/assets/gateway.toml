@@ -1,0 +1,12 @@
+# Desired state only. Torii does not apply or inspect network configuration yet.
+[wan]
+interface = "eth0"
+address = "dhcp"
+
+[lan]
+interface = "eth1"
+address = "192.168.10.1"
+prefix = 24
+
+[firewall]
+wan_ingress = "deny"

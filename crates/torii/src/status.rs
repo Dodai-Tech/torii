@@ -5,10 +5,7 @@
 
 use crate::inventory::Interface;
 
-/// The `torii.gateway.v1` Protocol Buffer package.
-pub mod v1 {
-    include!(concat!(env!("OUT_DIR"), "/torii.gateway.v1.rs"));
-}
+pub use torii_protocol::v1;
 
 /// Construct an available snapshot from a caller-supplied inventory.
 ///

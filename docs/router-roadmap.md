@@ -19,6 +19,10 @@ The same namespaces remain up for a second phase. The lab sends an intentionally
 
 The [GitHub-hosted Linux run](https://github.com/Dodai-Tech/torii/actions/runs/50667956005) passed the forwarding and atomic-rejection checks. The separate [Rust executor example](lab-firewall.md) also applied a valid but disruptive policy and explicitly restored forwarding in the same topology. This covers selected IPv4 ICMP paths, not host INPUT protection, IPv6, timed rollback, or a real management service. The Incus/AdGuard job passed on a separate VM, so coexistence on one appliance remains unverified.
 
+## Workspace boundaries
+
+The existing implementation is divided into `torii-config` (validated configuration), `torii-gateway` (transactions and recovery), `torii-linux` (inventory and namespace firewall lab), `torii-dhcp` (offline allocation, codec, and sessions), `torii-protocol` (transport-neutral status messages), `torii-apps` (catalog and Incus plans), and `torii` (CLI and compatibility facade). These crate boundaries do not imply a production-ready router or controller.
+
 ## Current foundations
 
 - **Gateway:** Namespace-only firewall executor and [experimental apply coordinator](transactions.md). Coordinator tests use an injected executor; confirmation is not durable and no independent watchdog exists.

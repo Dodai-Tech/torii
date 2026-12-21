@@ -8,7 +8,7 @@ use torii::status::v1::GatewayStatus;
 
 fn protoc(mode: &str, input: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut child = Command::new(protoc_bin_vendored::protoc_bin_path()?)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../torii-protocol"))
         .args([mode, "-Iproto", "proto/torii/gateway/v1/status.proto"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

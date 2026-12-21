@@ -128,7 +128,7 @@ impl LabFirewall {
             let namespace = self.namespace.as_deref().ok_or_else(closed)?.to_owned();
             linux::verify_namespace(&namespace)?;
             let fixture = linux::Fixture::create(&namespace)?;
-            let known_text = include_str!("../../../examples/gateway.toml");
+            let known_text = include_str!("../assets/gateway.toml");
             let candidate_text = known_text.replace("192.168.10.1", "192.168.11.1");
             let known = crate::parse_config(known_text).map_err(io::Error::other)?;
             let candidate = crate::parse_config(&candidate_text).map_err(io::Error::other)?;
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn restoration_fixture_candidate_is_valid_and_changes_forwarding_subnet()
     -> Result<(), Box<dyn std::error::Error>> {
-        let source = include_str!("../../../examples/gateway.toml");
+        let source = include_str!("../assets/gateway.toml");
         let original = crate::parse_config(source)?;
         let candidate = crate::parse_config(&source.replace("192.168.10.1", "192.168.11.1"))?;
         let initial_rules = crate::firewall::render(&original)?;

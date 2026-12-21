@@ -33,6 +33,7 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
       matrix: ${{ steps.m.outputs.matrix }}
+      crates_io: ${{ steps.m.outputs.crates_io }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -151,6 +152,7 @@ jobs:
   crates-io:
     name: crates.io
     needs: [validate, publish]
+    if: needs.validate.outputs.crates_io != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

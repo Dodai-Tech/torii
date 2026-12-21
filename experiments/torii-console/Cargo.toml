@@ -12,4 +12,4 @@ license = "MIT"
 [dependencies]
 fusuma = "=0.3.1"
 fusuma-platform-desktop = "=0.3.1"
-torii = { path = "../../crates/torii", version = "0.1" }
+torii = { path = "../../crates/torii" }

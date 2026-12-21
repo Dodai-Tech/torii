@@ -22,12 +22,11 @@ use crate::Config;
 /// cannot occur through the current public config parser.
 #[must_use = "a preview has no effect unless its result is inspected"]
 pub fn render(config: &Config) -> Result<String, AddrParseError> {
-    let raw = &config.0;
-    let ip: Ipv4Addr = raw.lan.address.parse()?;
-    let prefix = raw.lan.prefix;
+    let ip: Ipv4Addr = config.lan_address().parse()?;
+    let prefix = config.lan_prefix();
     let network = Ipv4Addr::from(network_address(u32::from(ip), prefix));
-    let lan = &raw.lan.interface;
-    let wan = &raw.wan.interface;
+    let lan = config.lan_interface();
+    let wan = config.wan_interface();
     Ok(format!(
         "# Preview only: no changes have been applied.\n\
          # IPv4 forward and NAT only; local input and IPv6 are unmanaged.\n\
@@ -84,7 +83,7 @@ mod tests {
     use super::{network_address, render};
     use crate::parse_config;
 
-    const EXAMPLE: &str = include_str!("../../../examples/gateway.toml");
+    const EXAMPLE: &str = include_str!("../assets/gateway.toml");
 
     #[test]
     fn network_address_masks_all_supported_prefix_lengths() {
@@ -143,14 +142,6 @@ mod tests {
         let text = EXAMPLE.replace("eth1", "bad\\\"name");
         let error = parse_config(&text).expect_err("quotes are forbidden in interface names");
         assert!(error.contains("lan.interface"));
-    }
-
-    #[test]
-    fn fails_closed_if_address_invariant_is_broken() -> Result<(), String> {
-        let mut config = parse_config(EXAMPLE)?;
-        config.0.lan.address = "invalid".to_owned();
-        assert!(render(&config).is_err());
-        Ok(())
     }
 
     #[test]

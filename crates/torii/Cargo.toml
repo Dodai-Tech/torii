@@ -5,6 +5,7 @@ readme = "README.md"
 keywords = []
 categories = ["command-line-utilities"]
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,16 +21,15 @@ name = "torii"
 path = "src/main.rs"
 
 [dependencies]
-serde.workspace = true
-toml.workspace = true
-schemars.workspace = true
-prost.workspace = true
-
-[build-dependencies]
-prost-build.workspace = true
-protoc-bin-vendored.workspace = true
+torii-config.workspace = true
+torii-gateway.workspace = true
+torii-linux.workspace = true
+torii-dhcp.workspace = true
+torii-protocol.workspace = true
+torii-apps.workspace = true
 
 [dev-dependencies]
+prost.workspace = true
 serde_json.workspace = true
 protoc-bin-vendored.workspace = true
 

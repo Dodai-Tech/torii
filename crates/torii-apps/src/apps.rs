@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-const BUILTIN: &str = include_str!("../../../catalog/apps.toml");
+const BUILTIN: &str = include_str!("../assets/apps.toml");
 const MAX_CATALOG_BYTES: usize = 64 * 1024;
 
 /// Linux host architecture selected by the operator.
@@ -403,7 +403,7 @@ mod tests {
         let text = format!("{}\n", serde_json::to_string_pretty(&schema)?);
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/apps-catalog.schema.json"
+            "/assets/apps-catalog.schema.json"
         );
         if std::env::var_os("UPDATE_SCHEMA").is_some() {
             std::fs::write(path, &text)?;

@@ -548,12 +548,66 @@ name = "torii"
 version = "0.1.0"
 dependencies = [
  "prost",
- "prost-build",
  "protoc-bin-vendored",
+ "serde_json",
+ "torii-apps",
+ "torii-config",
+ "torii-dhcp",
+ "torii-gateway",
+ "torii-linux",
+ "torii-protocol",
+]
+
+[[package]]
+name = "torii-apps"
+version = "0.1.0"
+dependencies = [
  "schemars",
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "torii-config"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "torii-dhcp"
+version = "0.1.0"
+dependencies = [
+ "torii-config",
+]
+
+[[package]]
+name = "torii-gateway"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+ "torii-config",
+]
+
+[[package]]
+name = "torii-linux"
+version = "0.1.0"
+dependencies = [
+ "torii-config",
+]
+
+[[package]]
+name = "torii-protocol"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-build",
+ "protoc-bin-vendored",
 ]
 
 [[package]]

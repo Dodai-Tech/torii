@@ -12,6 +12,12 @@ authors = ["Sorin Albu-Irimies"]
 repository = "https://github.com/Dodai-Tech/torii"
 
 [workspace.dependencies]
+torii-config = { version = "0.1.0", path = "crates/torii-config" }
+torii-gateway = { version = "0.1.0", path = "crates/torii-gateway" }
+torii-linux = { version = "0.1.0", path = "crates/torii-linux" }
+torii-dhcp = { version = "0.1.0", path = "crates/torii-dhcp" }
+torii-protocol = { version = "0.1.0", path = "crates/torii-protocol" }
+torii-apps = { version = "0.1.0", path = "crates/torii-apps" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 schemars = "1"

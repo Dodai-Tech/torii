@@ -45,7 +45,7 @@ def "test workflows: bounded proof runs independently on GitHub" [] {
     assert ("workflow_dispatch" in ($wf.on | columns)) "manual Kani run is available"
     let step = $wf.jobs.kani.steps | where {|s| ($s.uses? | default "") | str starts-with "model-checking/kani-github-action@" } | first
     assert equal $step.with.kani-version "0.68.0"
-    assert equal $step.with.args "-p torii --lib"
+    assert equal $step.with.args "-p torii-linux --lib"
 }
 
 def "test workflows: gitea bumps its actions nightly" [] {

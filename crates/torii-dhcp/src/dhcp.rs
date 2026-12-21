@@ -78,12 +78,10 @@ impl Pool {
         end: Ipv4Addr,
     ) -> Result<Self, PoolError> {
         let router = config
-            .0
-            .lan
-            .address
+            .lan_address()
             .parse::<Ipv4Addr>()
             .map_err(|_| PoolError::GatewayInvariant)?;
-        let prefix = config.0.lan.prefix;
+        let prefix = config.lan_prefix();
         if !(1..=30).contains(&prefix) {
             return Err(PoolError::GatewayInvariant);
         }

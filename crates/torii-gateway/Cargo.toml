@@ -1,0 +1,19 @@
+[package]
+name = "torii-gateway"
+description = "Torii gateway component"
+readme = "README.md"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+torii-config.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

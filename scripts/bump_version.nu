@@ -100,7 +100,7 @@ export def set_extension_version [text: string, version: string]: nothing -> str
 use ci/check_versions.nu [EXTRA_MANIFESTS]
 use version.nu [cargo_version]
 
-const TOUCHED = ["Cargo.toml" "Cargo.lock" "fuzz/Cargo.lock" "CHANGELOG.md"]
+const TOUCHED = ["Cargo.toml" "Cargo.lock" "fuzz/Cargo.lock" "experiments/torii-console/Cargo.lock" "CHANGELOG.md"]
 
 # The files to commit: those that exist and that git does not ignore (`git add`
 # refuses an ignored file; some repos ignore fuzz/Cargo.lock).
@@ -181,10 +181,11 @@ def main [
 
         ^cargo update --workspace
         ^cargo metadata --locked --format-version 1 | ignore
-        # fuzz/ is its own workspace and records our crate's version too; resolving
-        # it refreshes the path dependency without upgrading anything else.
-        if ("fuzz/Cargo.toml" | path exists) {
-            do { cd fuzz; ^cargo metadata --format-version 1 | ignore }
+        # Refresh path dependency versions in the standalone workspaces.
+        for manifest in ["fuzz/Cargo.toml" "experiments/torii-console/Cargo.toml"] {
+            if ($manifest | path exists) {
+                ^cargo metadata --manifest-path $manifest --format-version 1 | ignore
+            }
         }
         print $"(ansi green)✓(ansi reset) Cargo.lock updated."
 

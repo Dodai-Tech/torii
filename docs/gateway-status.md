@@ -1,6 +1,6 @@
 # Gateway status contract
 
-`crates/torii/proto/torii/gateway/v1/status.proto` defines a transport-neutral,
+`crates/torii-protocol/proto/torii/gateway/v1/status.proto` defines a transport-neutral,
 read-only Protobuf message. The crate generates `torii::status::v1` with prost at
 build time using a vendored `protoc`; no system `protoc` is required. The schema
 ships with the crate. See `cargo test -p torii --test status_wire` for a

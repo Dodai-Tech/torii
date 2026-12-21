@@ -597,12 +597,37 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 name = "torii"
 version = "0.1.0"
 dependencies = [
- "prost",
- "prost-build",
- "protoc-bin-vendored",
+ "torii-apps",
+ "torii-config",
+ "torii-dhcp",
+ "torii-gateway",
+ "torii-linux",
+ "torii-protocol",
+]
+
+[[package]]
+name = "torii-apps"
+version = "0.1.0"
+dependencies = [
  "schemars",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "torii-config"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "torii-dhcp"
+version = "0.1.0"
+dependencies = [
+ "torii-config",
 ]
 
 [[package]]
@@ -611,6 +636,31 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "torii",
+]
+
+[[package]]
+name = "torii-gateway"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+ "torii-config",
+]
+
+[[package]]
+name = "torii-linux"
+version = "0.1.0"
+dependencies = [
+ "torii-config",
+]
+
+[[package]]
+name = "torii-protocol"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-build",
+ "protoc-bin-vendored",
 ]
 
 [[package]]
