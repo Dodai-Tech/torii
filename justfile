@@ -172,9 +172,23 @@ deps-update-now: (gh-run "deps-update")
 security-now: (gh-run "security")
     -just gitea-run security
 
-# Fuzz workflow, now, on both hosts
+# Fuzz workflow, now, on GitHub and Gitea Starscream
 fuzz-now: (gh-run "fuzz")
     -just gitea-run fuzz
+
+# Run the GitHub-only bounded IPv4 proofs
+kani-now: (gh-run "kani")
+
+# Run the GitHub-hosted disposable IPv4 and Incus labs
+linux-lab-now: (gh-run "incus-lab")
+
+# Run the standalone, read-only Fusuma Console prototype
+run-console:
+    cargo run --locked --manifest-path experiments/torii-console/Cargo.toml
+
+# Test the standalone Fusuma Console without launching a window
+test-console:
+    cargo test --locked --manifest-path experiments/torii-console/Cargo.toml
 
 # ── Changelog ─────────────────────────────────────────────────────────────────
 
@@ -293,9 +307,13 @@ push-tags-all:
 # Latest commit + tags to every remote, after the gate (no bump)
 push-release-all: check-all push-all
 
-# Force-push the current branch to every remote (no lease — be sure!)
+# Force-push the current branch to every remote with a lease
 push-all-force:
     nu scripts/remotes.nu push --force
+
+# Fetch all configured remotes without modifying the current branch
+fetch-all:
+    git fetch --all
 
 # Pull the current branch from GitHub
 pull:
@@ -313,10 +331,9 @@ pull-codeberg:
 pull-all:
     nu scripts/remotes.nu pull
 
-# Force-sync Gitea Starscream with this checkout (branch + tags) — the nightlies diverge
+# Sync Gitea Starscream with this checkout using a branch lease; never overwrite tags
 sync-gitea-starscream:
-    git push gitea-starscream (git branch --show-current) --force
-    git push gitea-starscream --tags --force
+    git push --force-with-lease --follow-tags gitea-starscream (git branch --show-current)
 
 # Regenerate .forgejo/workflows (Codeberg) from .gitea/workflows
 forgejo-sync:

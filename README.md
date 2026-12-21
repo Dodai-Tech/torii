@@ -33,6 +33,10 @@ The file requires distinct WAN and LAN interface names, WAN IPv4 DHCP, a LAN IPv
 
 ## Development
 
+Run `just --list` for the recipe index. `just run-console` and `just test-console` use the standalone Fusuma workspace. `just kani-now` and `just linux-lab-now` dispatch the GitHub-only proof and disposable Linux lab workflows, respectively.
+
+For repository maintenance, `just setup-remotes` adds missing remote entries without replacing existing URLs; `just remotes` shows them and `just fetch-all` checks access. The three configured destinations use `origin` (GitHub), `gitea-starscream`, and `codeberg`. Use `just push-all` for the current branch and its annotated tags, or the per-host `push`, `pull`, and `release` recipes. Fetch and rebase against GitHub before syncing a rewritten branch; `just push-all-force` uses branch leases and does not overwrite existing tags.
+
 `just check-all` runs formatting, Clippy, tests, documentation, version checks, unused dependency checks and Nushell tests. `just fuzz-all` runs fuzz targets on nightly. Security workflows run cargo-audit, cargo-deny and Gitleaks. A separate scheduled/manual GitHub Kani job is configured to check IPv4 subnet-mask arithmetic for all 32-bit addresses with prefixes 1–30; Kani has not yet been run on this change. This narrow check does not verify the router, TOML parser, rendered firewall, or live nftables behavior. See [development notes](docs/development.md). The workspace has a pure logic library and thin CLI in `crates/torii`, fuzz targets in `fuzz/`, and Nushell development tooling in `scripts/`. GitHub, Gitea and Codeberg workflow templates are provided; they are not evidence that a remote CI run has passed. Releases and the changelog use the scaffold's tooling.
 
 ## License

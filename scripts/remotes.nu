@@ -27,7 +27,7 @@ export def targets [configured: list<string>] {
 # The git arguments for one remote.
 export def git_args [op: string, remote: string, branch: string, --force] {
     match $op {
-        "push" => ([push --follow-tags] | append (if $force { [--force] } else { [] }) | append [$remote $branch])
+        "push" => ([push --follow-tags] | append (if $force { [$"--force-with-lease=refs/heads/($branch)"] } else { [] }) | append [$remote $branch])
         "push-tags" => [push $remote --tags]
         "pull" => [pull $remote $branch]
         _ => (error make { msg: $"unknown operation ($op)" })

@@ -20,7 +20,7 @@ def "test remotes: unconfigured remotes are skipped" [] {
 
 def "test remotes: push carries tags and force only when asked" [] {
     assert equal (git_args push origin main) [push --follow-tags origin main]
-    assert equal (git_args push origin main --force) [push --follow-tags --force origin main]
+    assert equal (git_args push origin main --force) [push --follow-tags "--force-with-lease=refs/heads/main" origin main]
     assert equal (git_args push-tags origin main) [push origin --tags]
     assert equal (git_args pull origin main) [pull origin main]
 }
