@@ -25,13 +25,13 @@ The existing implementation is divided into `torii-config` (validated configurat
 
 ## Current foundations
 
-- **Gateway:** Namespace-only firewall executor and [experimental apply coordinator](transactions.md). A lab-only adapter connects them for the new deterministic expiry scenario; live results are pending. Confirmation is not durable and no independent watchdog exists.
+- **Gateway:** Namespace-only firewall executor and [experimental apply coordinator](transactions.md). A lab-only adapter demonstrated deadline-driven restoration of forwarding in the same topology in [hosted Linux run 50867611122](https://github.com/Dodai-Tech/torii/actions/runs/50867611122). Confirmation is not durable and no independent watchdog exists.
 - **IPv4 services:** Read-only Linux NIC inventory and [offline DHCP sessions](dhcp.md). No DHCP listener or WAN DHCP client.
 - **Platform:** [Protobuf status contract](gateway-status.md) without a transport, [read-only Fusuma catalog prototype](console-apps.md), and [offline Incus lifecycle planning](incus.md).
 
 ## Remaining roadmap
 
-1. **Safe gateway apply:** run the new coordinator/namespace-executor deadline scenario in a disposable hosted VM and verify that the expired valid change restores forwarding without manual reapply. Add durable confirmation, an independent watchdog, and crash recovery before production apply. Protect router-local INPUT, handle firewall coexistence and IPv6 deliberately, and test loss of real management access.
+1. **Safe gateway apply:** add durable confirmation, an independent watchdog, and crash recovery before production apply. Protect router-local INPUT, handle firewall coexistence and IPv6 deliberately, and test loss of real management access.
 2. **Basic IPv4 gateway:** acquire and renew WAN DHCP; manage LAN address, routes, forwarding and NAT; add a LAN DHCP listener with reservations and an explicitly chosen DNS resolver and fallback. Prove reboot behavior and controller-loss continuity.
 3. **Networks and policy:** VLANs and guest isolation, port forwarding and IPv6 addressing/delegation, firewall and DNS. Test cross-network isolation and IPv6 separately; avoid silently leaving IPv6 unfiltered.
 4. **Operations and security:** WireGuard using maintained implementations, traffic metrics and client inventory, backups, audit events, updates and recovery. Later consider multi-WAN, SQM and application identification.
