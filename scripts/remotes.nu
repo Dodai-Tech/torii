@@ -16,7 +16,7 @@
 export const REMOTES = {
     origin: "git@github.com:Dodai-Tech/torii.git"
     gitea-starscream: "gitea@192.168.1.44:sorin/torii.git"
-    codeberg: "ssh://git@codeberg.org/Dodai-Tech/torii.git"
+    codeberg: "ssh://git@codeberg.org/sorinirimies/torii.git"
 }
 
 # The wanted remotes that are configured, in REMOTES order.
