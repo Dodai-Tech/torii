@@ -2,7 +2,7 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # Torii — One git operation on every remote
 # ──────────────────────────────────────────────────────────────────────────────
-# GitHub (origin), Gitea (gitea-starscream) and Codeberg (codeberg) are independent hosts, no mirroring.
+# GitHub, both Gitea hosts and Codeberg are independent repositories.
 # Unconfigured remotes are skipped; a failing remote doesn't stop the others, but
 # the run fails at the end.
 #
@@ -16,6 +16,7 @@
 export const REMOTES = {
     origin: "git@github.com:Dodai-Tech/torii.git"
     gitea-starscream: "gitea@192.168.1.44:sorin/torii.git"
+    gitea-microlab: "ssh://git@192.168.1.204:30009/sorin/torii.git"
     codeberg: "ssh://git@codeberg.org/sorinirimies/torii.git"
 }
 

@@ -10,7 +10,8 @@ use ../gitea_run.nu [dispatch_url]
 use ../ci/fuzz_all.nu [fuzz_args toolchains FALLBACK_DAYS]
 
 def "test remotes: all hosts, github first" [] {
-    assert equal ($REMOTES | columns) ["origin" "gitea-starscream" "codeberg"]
+    assert equal ($REMOTES | columns) ["origin" "gitea-starscream" "gitea-microlab" "codeberg"]
+    assert equal (targets ["codeberg" "gitea-microlab" "origin"]) ["origin" "gitea-microlab" "codeberg"]
 }
 
 def "test remotes: unconfigured remotes are skipped" [] {

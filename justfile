@@ -250,12 +250,16 @@ release-initial: _check-git-cliff check-all
     nu scripts/release_initial.nu
     git push --follow-tags origin (git branch --show-current)
 
-# Bump, tag and push to every remote — starts the Release workflows on both hosts
+# Bump, tag and push to every remote — starts enabled Release workflows
 release-all version: (bump version) push-all
 
 # Bump, tag and push to Gitea only
 release-gitea-starscream version: (bump version)
     git push --follow-tags gitea-starscream (git branch --show-current)
+
+# Bump, tag and push to Gitea Microlab only
+release-gitea-microlab version: (bump version)
+    git push --follow-tags gitea-microlab (git branch --show-current)
 
 release-codeberg version: (bump version)
     git push --follow-tags codeberg (git branch --show-current)
@@ -274,7 +278,7 @@ package target:
     nu scripts/ci/build_release.nu {{ target }}
     nu scripts/ci/package.nu {{ target }} --out dist
 
-# ── Git remotes (GitHub = origin, Gitea = gitea-starscream, Codeberg = codeberg; no mirroring) ─────
+# ── Git remotes (GitHub, Gitea Starscream, Gitea Microlab, Codeberg) ────────────
 
 # Push the current branch + tags to every configured remote (continues on failure)
 push-all:
@@ -291,6 +295,10 @@ push:
 # Push the current branch to Gitea Starscream
 push-gitea-starscream:
     git push gitea-starscream (git branch --show-current)
+
+# Push the current branch to Gitea Microlab
+push-gitea-microlab:
+    git push gitea-microlab (git branch --show-current)
 
 # Push the current branch to Codeberg
 push-codeberg:
@@ -322,6 +330,10 @@ pull:
 # Pull the current branch from Gitea Starscream
 pull-gitea-starscream:
     git pull gitea-starscream (git branch --show-current)
+
+# Pull the current branch from Gitea Microlab
+pull-gitea-microlab:
+    git pull gitea-microlab (git branch --show-current)
 
 # Pull the current branch from Codeberg
 pull-codeberg:
