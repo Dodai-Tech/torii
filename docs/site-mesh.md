@@ -4,7 +4,7 @@
 
 The integration reference is Noren revision `9cd1d20fe220a205a1af391c1a68ce417f5f5da1`. At that revision, `noren coordinator enroll NAME --route CIDR` approves a route; its `crates/noren-cli/tests/mesh_e2e.rs` shows a coordinator reached through a bootstrap peer over a real tunnel. Noren requires Rust 1.93; Torii remains on Rust 1.90. The manual lab checks out that exact revision and builds it separately with `--locked`; Torii does not link Noren. Noren's cross-node route check rejects an identical route; do not assume it rejects every nested overlap. Torii must validate the full set of site prefixes, not just each local/remote pair, before a multi-site activation.
 
-## Disposable Linux integration lab — results pending
+## Disposable Linux integration lab
 
 Run `.github/workflows/site-mesh-lab.yml` manually on a disposable GitHub-hosted Ubuntu VM. The Nushell fixture builds Torii and the pinned Noren with `--locked`, then creates five isolated namespaces: two LANs, two Torii-policy gateways, and a synthetic WAN. A third Noren node and its coordinator live in the WAN namespace. This extra node is essential: a static bootstrap peer remains fixed and cannot also learn a site's approved LAN subnet. No relay or real internet is used.
 
@@ -20,4 +20,12 @@ nu scripts/ci/site_mesh_lab.nu --disposable-vm --noren-source /path/to/noren-vpn
 
 The command builds both binaries before using `sudo` to run the same five-namespace fixture. `systemd-detect-virt --vm` is an additional guard, not a guarantee that a VM is safe to use. This mode does not test connectivity between physical hosts.
 
-**Hosted run blocked before execution:** [hosted run `50940895976`](https://github.com/Dodai-Tech/torii/actions/runs/50940895976) could not check out the pinned Noren revision because the repository is private and Torii's workflow token cannot read it. Use a disposable VM with separately authorized source access, or rerun hosted CI once the pinned source is publicly accessible. Offline unit tests and Linux cross-compilation do not establish live isolation, route approval or link recovery. It does not provide production provisioning, persistent peer state, gateway HA, a watchdog, INPUT protection, IPv6 or an authenticated Console integration.
+**Verified:** the five-namespace fixture passed in one disposable Ubuntu KVM guest on Nadia with Torii `76d7d3f` and Noren `9cd1d20`. The separately orchestrated cross-host check below is not part of this script.
+
+**Hosted run blocked before execution:** [hosted run `50940895976`](https://github.com/Dodai-Tech/torii/actions/runs/50940895976) could not check out the pinned Noren revision because the repository is private and Torii's workflow token cannot read it. Use a disposable VM with separately authorized source access, or rerun hosted CI once the pinned source is publicly accessible.
+
+## Cross-host verification
+
+A separate functional test passed with the same revisions in two disposable KVM guests on different physical hosts. Both peers reported using Noren's TCP relay, carried over loopback-bound SSH forwards. LAN traffic was blocked before approval, passed bidirectionally after approval, and incremented Torii's drop counter when sent to an unapproved destination. Closing the SSH path stopped approved site traffic; restoring it brought traffic back. Stopping Noren on one site stopped site traffic while both synthetic WAN paths remained reachable.
+
+This verifies cross-host policy and connectivity **over the relay**, not native UDP, NAT traversal, or real internet continuity. The lab does not provide production provisioning, persistent peer state, gateway HA, a watchdog, INPUT protection, IPv6, or authenticated Console integration.
