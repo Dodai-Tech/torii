@@ -4,10 +4,20 @@
 
 The integration reference is Noren revision `9cd1d20fe220a205a1af391c1a68ce417f5f5da1`. At that revision, `noren coordinator enroll NAME --route CIDR` approves a route; its `crates/noren-cli/tests/mesh_e2e.rs` shows a coordinator reached through a bootstrap peer over a real tunnel. Noren requires Rust 1.93; Torii remains on Rust 1.90. The manual lab checks out that exact revision and builds it separately with `--locked`; Torii does not link Noren. Noren's cross-node route check rejects an identical route; do not assume it rejects every nested overlap. Torii must validate the full set of site prefixes, not just each local/remote pair, before a multi-site activation.
 
-## Disposable hosted integration lab — results pending
+## Disposable Linux integration lab — results pending
 
 Run `.github/workflows/site-mesh-lab.yml` manually on a disposable GitHub-hosted Ubuntu VM. The Nushell fixture builds Torii and the pinned Noren with `--locked`, then creates five isolated namespaces: two LANs, two Torii-policy gateways, and a synthetic WAN. A third Noren node and its coordinator live in the WAN namespace. This extra node is essential: a static bootstrap peer remains fixed and cannot also learn a site's approved LAN subnet. No relay or real internet is used.
 
 The fixture checks distinct and overlapping LANs before namespace creation; baseline internet-like NAT; established Noren tunnel without LAN sharing; coordinator route enrollment and bidirectional site traffic; an unapproved tunnel destination counted at the Torii default-drop chain; and stopping Noren on B while both LANs retain their independent synthetic WAN access. An additional counter in the WAN namespace proves the anti-leak control is sensitive: removing B's site policy makes a packet for A appear on the WAN; restoring it blocks that packet. The last negative control covers B-to-A only. The lab installs preview rules solely in its gateway namespaces and destroys its own jobs, namespaces, and temporary keys. A SIGKILL or host failure may leave resources behind. The GitHub event and runner checks are guardrails, not a VM attestation.
 
-**Blocked before execution:** [hosted run `50940895976`](https://github.com/Dodai-Tech/torii/actions/runs/50940895976) could not check out the pinned Noren revision because the repository is private and Torii's workflow token cannot read it. Use a disposable VM with separately authorized source access, or rerun hosted CI once the pinned source is publicly accessible. Offline unit tests and Linux cross-compilation do not establish live isolation, route approval or link recovery. It does not provide production provisioning, persistent peer state, gateway HA, a watchdog, INPUT protection, IPv6 or an authenticated Console integration.
+### Run in an authorized disposable VM
+
+Use a fresh Linux VM (not a physical host, LXC, or shared CI runner) with `sudo`, `iproute2`, `ping`, `nft`, `/dev/net/tun`, Nushell 0.116.1, and Rust 1.93 or later for Noren. Obtain a clean Noren checkout at the pinned revision through authorized access; the script never clones it or requests credentials. From the Torii checkout, run as a normal user:
+
+```text
+nu scripts/ci/site_mesh_lab.nu --disposable-vm --noren-source /path/to/noren-vpn
+```
+
+The command builds both binaries before using `sudo` to run the same five-namespace fixture. `systemd-detect-virt --vm` is an additional guard, not a guarantee that a VM is safe to use. This mode does not test connectivity between physical hosts.
+
+**Hosted run blocked before execution:** [hosted run `50940895976`](https://github.com/Dodai-Tech/torii/actions/runs/50940895976) could not check out the pinned Noren revision because the repository is private and Torii's workflow token cannot read it. Use a disposable VM with separately authorized source access, or rerun hosted CI once the pinned source is publicly accessible. Offline unit tests and Linux cross-compilation do not establish live isolation, route approval or link recovery. It does not provide production provisioning, persistent peer state, gateway HA, a watchdog, INPUT protection, IPv6 or an authenticated Console integration.

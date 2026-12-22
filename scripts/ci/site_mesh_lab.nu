@@ -214,23 +214,36 @@ def run-lab [noren: string, preview: string] {
     print 'site_mesh_lab=passed'
 }
 
-def main [--inside, --noren: string, --preview: string] {
-    if ($nu.os-info.name != 'linux') or ($env.GITHUB_ACTIONS? != 'true') or ($env.RUNNER_ENVIRONMENT? != 'github-hosted') or ($env.GITHUB_EVENT_NAME? != 'workflow_dispatch') {
-        error make {msg: 'site mesh lab requires a manually dispatched disposable GitHub Linux VM'}
+def main [--disposable-vm, --noren-source: string, --inside, --noren: string, --preview: string] {
+    if $disposable_vm {
+        require ($nu.os-info.name == 'linux') '--disposable-vm requires a Linux VM'
+        let vm = (do { ^systemd-detect-virt --vm --quiet } | complete)
+        require ($vm.exit_code == 0) '--disposable-vm requires a detected Linux VM; do not use a physical host or LXC'
+        require ($env.GITHUB_ACTIONS? != 'true') '--disposable-vm is not a CI runner override'
+    } else if ($nu.os-info.name != 'linux') or ($env.GITHUB_ACTIONS? != 'true') or ($env.RUNNER_ENVIRONMENT? != 'github-hosted') or ($env.GITHUB_EVENT_NAME? != 'workflow_dispatch') {
+        error make {msg: 'site mesh lab requires a manually dispatched disposable GitHub Linux VM or explicit --disposable-vm'}
     }
+    require ($noren_source == null or ($disposable_vm and not $inside)) '--noren-source is only for building in a disposable VM'
     let root = ($env.CURRENT_FILE | path dirname | path join .. .. | path expand)
+    let source = if $noren_source == null { $root | path join .noren-lab-source } else { $noren_source | path expand }
     cd $root
     if $inside {
         require ((^id -u | str trim) == '0') 'requires root inside disposable VM'
         require ($noren != null and $preview != null) 'requires prebuilt fixture binaries'
         run-lab $noren $preview
     } else {
-        let source = ($root | path join .noren-lab-source)
         require ((^git -C $source rev-parse HEAD | str trim) == $NOREN_REV) 'unexpected Noren revision'
-        ^cargo build --locked --example site_mesh_lab
-        ^cargo build --locked --manifest-path ($source | path join Cargo.toml) -p noren-cli
-        let lab = ($root | path join target debug examples site_mesh_lab)
-        let bin = ($source | path join target debug noren)
-        ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --noren $bin --preview $lab
+        require ((^git -C $source status --porcelain --untracked-files=no | str trim) == '') 'Noren checkout has modified tracked files'
+        let torii_target = ($root | path join target)
+        let noren_target = ($source | path join target)
+        ^cargo build --locked --target-dir $torii_target --example site_mesh_lab
+        ^cargo build --locked --target-dir $noren_target --manifest-path ($source | path join Cargo.toml) -p noren-cli
+        let lab = ($torii_target | path join debug examples site_mesh_lab)
+        let bin = ($noren_target | path join debug noren)
+        if $disposable_vm {
+            ^sudo $nu.current-exe $env.CURRENT_FILE --disposable-vm --inside --noren $bin --preview $lab
+        } else {
+            ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --noren $bin --preview $lab
+        }
     }
 }
