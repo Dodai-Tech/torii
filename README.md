@@ -33,7 +33,7 @@ The file requires distinct WAN and LAN interface names, WAN IPv4 DHCP, a LAN IPv
 
 ## Site mesh
 
-An [offline IPv4 site-link firewall preview](docs/site-mesh.md) is available for future Noren integration. It does not configure tunnels or prove live isolation. The two-site Linux integration lab remains unimplemented.
+An [offline IPv4 site-link firewall preview and manually dispatched Noren integration lab](docs/site-mesh.md) are available. The lab has not yet been run; neither constitutes a production provisioning path.
 
 ## Development
 

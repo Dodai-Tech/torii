@@ -7,6 +7,7 @@
 use std/assert
 use runner.nu *
 use ../ci/deps_update.nu [LOCKFILES]
+use ../ci/site_mesh_lab.nu [NOREN_REV node-config]
 use ../project.nu [SHELL_BOOTSTRAP]
 
 def root [] { $env.CURRENT_FILE | path dirname | path join ".." ".." }
@@ -26,7 +27,7 @@ const NIGHTLIES = [[file github gitea];
     ["fuzz.yml" "0 4 * * *" "0 4 * * *"]]
 
 def "test workflows: both hosts have the same workflows" [] {
-    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml"])
+    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml"])
     assert equal $gh (workflows ".gitea" | where $it != "actions-update.yml")
 }
 
@@ -37,6 +38,33 @@ def "test workflows: Incus lab is manual and GitHub hosted only" [] {
     let run_steps = ($wf.jobs.incus-lab.steps | where {|s| $s.run? != null } | get run)
     assert equal $run_steps ["nu scripts/ci/incus_lab.nu"]
     assert equal $wf.permissions.contents "read"
+}
+
+def "test workflows: site mesh is manual, hosted, and pins Noren" [] {
+    let wf = open (root | path join .github workflows site-mesh-lab.yml)
+    assert equal ($wf.on | columns) ["workflow_dispatch"]
+    assert equal $wf.jobs.site-mesh.runs-on "ubuntu-24.04"
+    let checkout = $wf.jobs.site-mesh.steps | where {|s| $s.with?.repository? == "sorinirimies/noren-vpn" } | first
+    assert equal $checkout.with.ref $NOREN_REV
+    assert equal $checkout.with.persist-credentials false
+    assert equal ($wf.jobs.site-mesh.steps | where {|s| $s.run? != null } | get run) ["nu scripts/ci/site_mesh_lab.nu"]
+}
+
+def "test workflows: site mesh bootstrap is separate from route peers" [] {
+    let coordinator = (node-config /tmp c 10.100.0.1 198.18.1.2)
+    let a = (node-config /tmp a 10.100.0.2 198.18.1.1)
+    assert not ($coordinator | str contains '[[peer]]')
+    assert ($a | str contains 'name = "c"')
+    assert ($a | str contains 'allowed_ips = ["10.100.0.1/32"]')
+    assert not ($a | str contains '192.168.10.0/24')
+    assert not ($a | str contains '192.168.20.0/24')
+}
+
+def "test workflows: site mesh rejects non-hosted invocation" [] {
+    let script = (root | path join scripts ci site_mesh_lab.nu)
+    let result = (with-env {GITHUB_ACTIONS: false} { do { ^nu $script } | complete })
+    assert ($result.exit_code != 0)
+    assert ($result.stderr | str contains 'requires a manually dispatched disposable GitHub Linux VM')
 }
 
 def "test workflows: bounded proof runs independently on GitHub" [] {

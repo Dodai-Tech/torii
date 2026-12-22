@@ -1,0 +1,29 @@
+name: Noren two-site lab
+
+# Hosted disposable VM only; no PR, schedule, or self-hosted runner.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  site-mesh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: sorinirimies/noren-vpn
+          ref: 9cd1d20fe220a205a1af391c1a68ce417f5f5da1
+          path: .noren-lab-source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Run disposable site mesh lab
+        run: nu scripts/ci/site_mesh_lab.nu
