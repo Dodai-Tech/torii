@@ -31,6 +31,10 @@ The file requires distinct WAN and LAN interface names, WAN IPv4 DHCP, a LAN IPv
 - **Future:** controller, Fusuma Console, and Proxmox LXC packaging for the controller.
 - **Future:** bootable appliance images and installer. See [deployment targets](docs/deployment.md) for ARM64 Raspberry Pi and x86-64 laptops, PCs, and servers.
 
+## Site mesh
+
+An [offline IPv4 site-link firewall preview](docs/site-mesh.md) is available for future Noren integration. It does not configure tunnels or prove live isolation. The two-site Linux integration lab remains unimplemented.
+
 ## Development
 
 Run `just --list` for the recipe index. `just run-console` and `just test-console` use the standalone Fusuma workspace. `just kani-now` and `just linux-lab-now` dispatch the GitHub-only proof and disposable Linux lab workflows, respectively.

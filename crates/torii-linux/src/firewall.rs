@@ -22,6 +22,10 @@ use crate::Config;
 /// cannot occur through the current public config parser.
 #[must_use = "a preview has no effect unless its result is inspected"]
 pub fn render(config: &Config) -> Result<String, AddrParseError> {
+    render_rules(config, "")
+}
+
+fn render_rules(config: &Config, site_rules: &str) -> Result<String, AddrParseError> {
     let ip: Ipv4Addr = config.lan_address().parse()?;
     let prefix = config.lan_prefix();
     let network = Ipv4Addr::from(network_address(u32::from(ip), prefix));
@@ -34,6 +38,7 @@ pub fn render(config: &Config) -> Result<String, AddrParseError> {
          table ip torii_gateway {{\n\
          \x20   chain forward {{\n\
          \x20       type filter hook forward priority filter; policy drop;\n\
+         {site_rules}\
          \x20       iifname \"{lan}\" oifname \"{wan}\" ip saddr {network}/{prefix} ct state {{ new, established, related }} accept\n\
          \x20       iifname \"{wan}\" oifname \"{lan}\" ip daddr {network}/{prefix} ct state {{ established, related }} accept\n\
          \x20   }}\n\
@@ -43,6 +48,62 @@ pub fn render(config: &Config) -> Result<String, AddrParseError> {
          \x20   }}\n\
          }}\n"
     ))
+}
+
+/// Render an isolated IPv4 policy for an explicitly authorized site link.
+///
+/// This is an offline preview; the caller must independently verify Noren's
+/// authenticated peer and route approval. `remote` is a canonical IPv4 CIDR.
+/// The result admits only LAN-to-remote and remote-to-LAN traffic on `tunnel`,
+/// and blocks forwarding that remote prefix over the WAN if the tunnel drops.
+/// It neither installs routes nor protects the router's own traffic.
+///
+/// # Errors
+/// Rejects invalid interfaces and CIDRs, noncanonical prefixes, overlaps with
+/// the local LAN, or an invalid local address.
+pub fn render_site_link(config: &Config, tunnel: &str, remote: &str) -> Result<String, String> {
+    if tunnel.is_empty()
+        || tunnel.len() > 15
+        || tunnel == "."
+        || tunnel == ".."
+        || tunnel == config.lan_interface()
+        || tunnel == config.wan_interface()
+        || !tunnel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err("invalid site tunnel interface".into());
+    }
+    let (address, prefix) = remote.split_once('/').ok_or("expected IPv4 CIDR")?;
+    let address: Ipv4Addr = address.parse().map_err(|_| "invalid remote address")?;
+    let prefix: u8 = prefix.parse().map_err(|_| "invalid remote prefix")?;
+    if !(1..=30).contains(&prefix) {
+        return Err("remote prefix must be between 1 and 30".into());
+    }
+    let remote_network = u32::from(address);
+    if network_address(remote_network, prefix) != remote_network {
+        return Err("remote CIDR must be canonical".into());
+    }
+    let local_address: Ipv4Addr = config
+        .lan_address()
+        .parse()
+        .map_err(|_| "invalid LAN address")?;
+    let local_prefix = config.lan_prefix();
+    let local_network = network_address(u32::from(local_address), local_prefix);
+    if network_address(remote_network, local_prefix.min(prefix))
+        == network_address(local_network, local_prefix.min(prefix))
+    {
+        return Err("site prefixes overlap".into());
+    }
+    let local = Ipv4Addr::from(local_network);
+    let lan = config.lan_interface();
+    let wan = config.wan_interface();
+    let rules = format!(
+        "        iifname \"{lan}\" oifname \"{wan}\" ip saddr {local}/{local_prefix} ip daddr {address}/{prefix} drop\n\
+         \x20       iifname \"{lan}\" oifname \"{tunnel}\" ip saddr {local}/{local_prefix} ip daddr {address}/{prefix} ct state {{ new, established, related }} accept\n\
+         \x20       iifname \"{tunnel}\" oifname \"{lan}\" ip saddr {address}/{prefix} ip daddr {local}/{local_prefix} ct state {{ new, established, related }} accept\n"
+    );
+    render_rules(config, &rules).map_err(|err| err.to_string())
 }
 
 // The public parser validates prefix in 1..=30 before constructing Config.
@@ -80,7 +141,7 @@ mod proofs {
 
 #[cfg(test)]
 mod tests {
-    use super::{network_address, render};
+    use super::{network_address, render, render_site_link};
     use crate::parse_config;
 
     const EXAMPLE: &str = include_str!("../assets/gateway.toml");
@@ -142,6 +203,67 @@ mod tests {
         let text = EXAMPLE.replace("eth1", "bad\\\"name");
         let error = parse_config(&text).expect_err("quotes are forbidden in interface names");
         assert!(error.contains("lan.interface"));
+    }
+
+    #[test]
+    fn approved_site_preview_is_scoped_and_prevents_wan_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = parse_config(EXAMPLE)?;
+        let base = render(&config)?;
+        assert!(!base.contains("noren0"));
+        let preview = render_site_link(&config, "noren0", "192.168.20.0/24")?;
+        let drop = "iifname \"eth1\" oifname \"eth0\" ip saddr 192.168.10.0/24 ip daddr 192.168.20.0/24 drop";
+        let wan = "iifname \"eth1\" oifname \"eth0\" ip saddr 192.168.10.0/24 ct state";
+        assert!(
+            preview.find(drop).expect("WAN fail-closed rule")
+                < preview.find(wan).expect("WAN allow rule")
+        );
+        assert!(preview.contains(
+            "iifname \"eth1\" oifname \"noren0\" ip saddr 192.168.10.0/24 ip daddr 192.168.20.0/24"
+        ));
+        assert!(preview.contains(
+            "iifname \"noren0\" oifname \"eth1\" ip saddr 192.168.20.0/24 ip daddr 192.168.10.0/24"
+        ));
+        assert_eq!(
+            preview,
+            render_site_link(&config, "noren0", "192.168.20.0/24")?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_overlapping_and_invalid_site_inputs() -> Result<(), Box<dyn std::error::Error>> {
+        let config = parse_config(EXAMPLE)?;
+        for remote in [
+            "192.168.10.0/24",
+            "192.168.0.0/16",
+            "192.168.10.0/25",
+            "192.168.20.1/24",
+            "0.0.0.0/0",
+            "192.168.20.0/31",
+            "192.168.20.0/24/4",
+            "::/24",
+        ] {
+            assert!(
+                render_site_link(&config, "noren0", remote).is_err(),
+                "{remote}"
+            );
+        }
+        for tunnel in [
+            "",
+            ".",
+            "..",
+            "eth0",
+            "eth1",
+            "bad\"name",
+            "0123456789012345",
+        ] {
+            assert!(
+                render_site_link(&config, tunnel, "192.168.20.0/24").is_err(),
+                "{tunnel}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
