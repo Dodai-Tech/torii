@@ -26,14 +26,14 @@ The existing implementation is divided into `torii-config` (validated configurat
 ## Current foundations
 
 - **Gateway:** Namespace-only firewall executor and [experimental apply coordinator](transactions.md). A lab-only adapter demonstrated deadline-driven restoration of forwarding in the same topology in [hosted Linux run 50867611122](https://github.com/Dodai-Tech/torii/actions/runs/50867611122). Confirmation is not durable and no independent watchdog exists.
-- **IPv4 services:** Read-only Linux NIC inventory and [offline DHCP sessions](dhcp.md). No DHCP listener or WAN DHCP client.
+- **IPv4 services:** Read-only Linux NIC inventory and [DHCP sessions with a bounded datagram bridge and loopback UDP harness](dhcp.md). No LAN listener or WAN DHCP client.
 - **Platform:** [Protobuf status contract](gateway-status.md) without a transport, [read-only Fusuma catalog prototype](console-apps.md), and [offline Incus lifecycle planning](incus.md).
 
 ## Remaining roadmap
 
 1. **Safe gateway apply:** add durable confirmation, an independent watchdog, and crash recovery before production apply. Protect router-local INPUT, handle firewall coexistence and IPv6 deliberately, and test loss of real management access.
 2. **Basic IPv4 gateway:** acquire and renew WAN DHCP; manage LAN address, routes, forwarding and NAT; add a LAN DHCP listener with reservations and an explicitly chosen DNS resolver and fallback. Prove reboot behavior and controller-loss continuity.
-3. **Networks and policy:** VLANs and guest isolation, port forwarding and IPv6 addressing/delegation, firewall and DNS. The [site-mesh lab](site-mesh.md) verified default isolation, approved traffic, and synthetic WAN continuity in one disposable VM and across two physical hosts via a Noren relay over SSH. Native UDP and NAT traversal remain unverified. Test cross-network isolation and IPv6 separately; avoid silently leaving IPv6 unfiltered.
+3. **Networks and policy:** VLANs and guest isolation, port forwarding and IPv6 addressing/delegation, firewall and DNS. The [site-mesh lab](site-mesh.md) verified default isolation, approved traffic, and synthetic WAN continuity in one disposable VM and across two physical hosts via a Noren relay over SSH. Torii validates the full proposed IPv4 route set offline, rejecting duplicates and nested overlaps, including between remote sites. This does not verify coordinator approval. Native UDP and NAT traversal remain unverified. Test cross-network isolation and IPv6 separately; avoid silently leaving IPv6 unfiltered.
 4. **Operations and security:** WireGuard using maintained implementations, traffic metrics and client inventory, backups, audit events, updates and recovery. Later consider multi-WAN, SQM and application identification.
 5. **Platform:** controller API and Fusuma Console for configuration, status and apps; optional Incus and Proxmox backends. Running or stopping an app must not reload the gateway policy, and DNS behavior on app failure must be explicit.
 6. **Deployment:** exercise in a disposable VM first, then test x86-64 and ARM64 Raspberry Pi hardware, image installation, recovery and upgrades. A cross-build is not a hardware test.
