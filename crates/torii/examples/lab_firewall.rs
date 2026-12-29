@@ -3,7 +3,14 @@
 use std::io;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().skip(1).collect::<Vec<_>>() != ["--disposable-ci-vm"] {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(target_os = "linux")]
+    if let [flag, mode] = args.as_slice()
+        && flag == "--internal-crash-worker"
+    {
+        return crash::worker(mode).map_err(Into::into);
+    }
+    if args != ["--disposable-ci-vm"] {
         return Err(io::Error::other("requires --disposable-ci-vm").into());
     }
     let source = include_str!("../../../examples/gateway.toml");
@@ -30,8 +37,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         lab.close()?;
     }
     println!("lab_coordinator_timeout_restoration=passed");
+    #[cfg(target_os = "linux")]
+    {
+        let mut lab = torii::lab_firewall::LabFirewall::create(true)?;
+        crash::run(&mut lab)?;
+        lab.close()?;
+        println!("lab_coordinator_process_recovery=passed");
+    }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[path = "lab_firewall/crash.rs"]
+mod crash;
 
 #[cfg(target_os = "linux")]
 mod deadline {

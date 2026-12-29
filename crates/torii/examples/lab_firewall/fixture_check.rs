@@ -35,9 +35,35 @@ pub(super) fn verify_fixture_table(snapshot: &str, subnet: &str) -> io::Result<(
     Ok(())
 }
 
+// Reject commands outside the parent's predetermined step sequence. The worker
+// never supplies a policy, command line, or namespace to the privileged parent.
+pub(super) fn verify_worker_message(actual: &str, expected: &str) -> io::Result<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "unexpected worker message {actual:?}"
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::verify_fixture_table;
+    use super::{verify_fixture_table, verify_worker_message};
+
+    #[test]
+    fn crash_worker_rejects_out_of_order_or_unrecognized_messages() {
+        for (expected, actual) in [
+            ("apply-candidate", "apply-baseline"),
+            ("ready", "apply-candidate"),
+            ("apply-baseline", "apply-candidate"),
+            ("recovered", "ready"),
+            ("apply-candidate", "nft flush ruleset"),
+        ] {
+            assert!(verify_worker_message(actual, expected).is_err());
+        }
+        assert!(verify_worker_message("apply-candidate", "apply-candidate").is_ok());
+    }
     const TABLE: &str = "chain forward { policy drop;\n iifname \"eth1\" oifname \"eth0\" ip saddr 192.168.10.0/24 ct state new accept\n iifname \"eth0\" oifname \"eth1\" ip daddr 192.168.10.0/24 ct state established accept\n}\nchain postrouting {\n oifname \"eth0\" ip saddr 192.168.10.0/24 masquerade\n}";
     #[test]
     fn fixture_table_verification_rejects_wrong_subnet_or_extra_rules() {
