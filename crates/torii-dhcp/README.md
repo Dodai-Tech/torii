@@ -1,5 +1,5 @@
 # torii-dhcp
 
-Offline DHCPv4 pool allocation, packet codec, and session model. No network listener or persistence.
+Experimental DHCPv4 pool allocation, packet codec, sessions, bounded datagram bridge, and explicitly loopback-only UDP harness. No LAN listener or persistent leases. See `docs/dhcp.md` for the precise transport and safety limitations.
 
 See the workspace README for current status and verification.
