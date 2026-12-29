@@ -15,6 +15,7 @@ pub struct Pool {
     start: Ipv4Addr,
     end: Ipv4Addr,
     router: Ipv4Addr,
+    prefix: u8,
 }
 
 /// A client-specific fixed address; the client identifier is an opaque byte string.
@@ -107,7 +108,20 @@ impl Pool {
         {
             return Err(PoolError::InvalidRange);
         }
-        Ok(Self { start, end, router })
+        Ok(Self {
+            start,
+            end,
+            router,
+            prefix,
+        })
+    }
+
+    pub(crate) fn matches_network(&self, router: Ipv4Addr, prefix: u8) -> bool {
+        self.router == router && self.prefix == prefix
+    }
+
+    pub(crate) fn allocates(&self, address: Ipv4Addr) -> bool {
+        address >= self.start && address <= self.end && address != self.router
     }
 
     /// Choose an existing active lease, a reserved address, or the lowest free address.

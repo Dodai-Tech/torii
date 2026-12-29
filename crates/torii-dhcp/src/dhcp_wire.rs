@@ -5,6 +5,8 @@
 
 use std::net::Ipv4Addr;
 
+use crate::Config;
+
 /// Maximum accepted DHCP payload size; no allocation depends on packet input.
 pub const MAX_PACKET_BYTES: usize = 1500;
 const HEADER: usize = 240;
@@ -160,6 +162,76 @@ pub struct ReplySettings {
     pub lease_seconds: u32,
 }
 
+/// Maximum DNS addresses in one DHCP option (the option length is one byte).
+pub const MAX_DNS_RESOLVERS: usize = 63;
+
+/// Validated LAN parameters explicitly selected by the caller.
+///
+/// This does not choose DNS fallback or imply that a resolver is reachable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkOptions {
+    router: Ipv4Addr,
+    prefix: u8,
+    resolvers: Vec<Ipv4Addr>,
+}
+
+impl NetworkOptions {
+    /// Construct parameters for a validated gateway LAN and explicit DNS list.
+    ///
+    /// # Errors
+    /// Rejects empty, duplicate, unusable, or excessive resolvers and subnet
+    /// network/broadcast addresses, and any invalid gateway invariant.
+    pub fn from_gateway(config: &Config, resolvers: &[Ipv4Addr]) -> Result<Self, PacketError> {
+        let router = config.lan_address().parse().map_err(|_| PacketError)?;
+        let prefix = config.lan_prefix();
+        if !(1..=30).contains(&prefix)
+            || !usable(router)
+            || !(1..=MAX_DNS_RESOLVERS).contains(&resolvers.len())
+        {
+            return Err(PacketError);
+        }
+        let options = Self {
+            router,
+            prefix,
+            resolvers: resolvers.to_vec(),
+        };
+        if !options.is_host(router) {
+            return Err(PacketError);
+        }
+        for (index, resolver) in resolvers.iter().enumerate() {
+            if !usable(*resolver)
+                || (options.in_subnet(*resolver) && !options.is_host(*resolver))
+                || resolvers[..index].contains(resolver)
+            {
+                return Err(PacketError);
+            }
+        }
+        Ok(options)
+    }
+
+    fn mask(&self) -> u32 {
+        u32::MAX << (32 - self.prefix)
+    }
+
+    fn in_subnet(&self, address: Ipv4Addr) -> bool {
+        u32::from(address) & self.mask() == u32::from(self.router) & self.mask()
+    }
+
+    fn is_host(&self, address: Ipv4Addr) -> bool {
+        let host = u32::from(address) & !self.mask();
+        self.in_subnet(address) && host != 0 && host != !self.mask() && usable(address)
+    }
+
+    pub(crate) fn matches_pool(&self, pool: &crate::dhcp::Pool, server: Ipv4Addr) -> bool {
+        pool.matches_network(self.router, self.prefix)
+            && server == self.router
+            && !self
+                .resolvers
+                .iter()
+                .any(|resolver| pool.allocates(*resolver))
+    }
+}
+
 /// Encode an OFFER for DISCOVER or an ACK for a selecting REQUEST.
 ///
 /// The result is padded to at least 300 bytes, at most 513 bytes, and echoes
@@ -171,6 +243,35 @@ pub struct ReplySettings {
 /// Returns [`PacketError`] if values are invalid or an ACK does not match the
 /// requested address and selected server.
 pub fn reply(request: &Request<'_>, settings: ReplySettings) -> Result<Vec<u8>, PacketError> {
+    reply_inner(request, settings, None)
+}
+
+/// Encode a reply including explicit subnet mask, router and DNS options.
+///
+/// The result is at most 779 bytes, including a 255-byte client identifier and
+/// the maximum resolver list. No fallback resolver is selected implicitly.
+/// # Errors
+/// Rejects invalid reply values or addresses outside the configured LAN.
+pub fn reply_with_network(
+    request: &Request<'_>,
+    settings: ReplySettings,
+    network: &NetworkOptions,
+) -> Result<Vec<u8>, PacketError> {
+    if !network.is_host(settings.address)
+        || !network.is_host(settings.server)
+        || settings.address == network.router
+        || settings.address == settings.server
+    {
+        return Err(PacketError);
+    }
+    reply_inner(request, settings, Some(network))
+}
+
+fn reply_inner(
+    request: &Request<'_>,
+    settings: ReplySettings,
+    network: Option<&NetworkOptions>,
+) -> Result<Vec<u8>, PacketError> {
     if !usable(settings.address)
         || !usable(settings.server)
         || settings.lease_seconds == 0
@@ -200,6 +301,17 @@ pub fn reply(request: &Request<'_>, settings: ReplySettings) -> Result<Vec<u8>, 
     packet.extend_from_slice(&settings.server.octets());
     packet.extend_from_slice(&[51, 4]);
     packet.extend_from_slice(&settings.lease_seconds.to_be_bytes());
+    if let Some(network) = network {
+        packet.extend_from_slice(&[1, 4]);
+        packet.extend_from_slice(&network.mask().to_be_bytes());
+        packet.extend_from_slice(&[3, 4]);
+        packet.extend_from_slice(&network.router.octets());
+        let dns_bytes = u8::try_from(network.resolvers.len() * 4).map_err(|_| PacketError)?;
+        packet.extend_from_slice(&[6, dns_bytes]);
+        for resolver in &network.resolvers {
+            packet.extend_from_slice(&resolver.octets());
+        }
+    }
     if let Some(client) = request.client_identifier {
         let len = u8::try_from(client.len()).map_err(|_| PacketError)?;
         packet.extend_from_slice(&[61, len]);

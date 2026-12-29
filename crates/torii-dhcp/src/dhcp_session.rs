@@ -6,7 +6,7 @@
 use std::net::Ipv4Addr;
 
 use crate::dhcp::{Lease, Pool, PoolError};
-use crate::dhcp_wire::{self, Kind, PacketError, ReplySettings};
+use crate::dhcp_wire::{self, Kind, NetworkOptions, PacketError, ReplySettings};
 
 /// Hard upper bound on the number of retained offers and leases.
 pub const MAX_SESSIONS: usize = 4096;
@@ -78,6 +78,7 @@ struct Entry {
 pub struct Sessions {
     pool: Pool,
     settings: Settings,
+    network: Option<NetworkOptions>,
     entries: Vec<Entry>,
     last_now: Option<u64>,
 }
@@ -98,9 +99,31 @@ impl Sessions {
         Ok(Self {
             pool,
             settings,
+            network: None,
             entries: Vec::new(),
             last_now: None,
         })
+    }
+
+    /// Create a session store that emits explicitly configured LAN options.
+    ///
+    /// This initial mode requires the DHCP server identifier to be the gateway:
+    /// the current allocator only excludes the gateway from the pool. Resolvers
+    /// must not be allocatable pool addresses; a gateway resolver is permitted.
+    /// # Errors
+    /// Rejects inconsistent gateway, pool, subnet or server settings, and the
+    /// invalid limits described by [`Self::new`].
+    pub fn with_network(
+        pool: Pool,
+        settings: Settings,
+        network: NetworkOptions,
+    ) -> Result<Self, SessionError> {
+        if !network.matches_pool(&pool, settings.server) {
+            return Err(SessionError::InvalidSettings);
+        }
+        let mut sessions = Self::new(pool, settings)?;
+        sessions.network = Some(network);
+        Ok(sessions)
     }
 
     /// Process one direct-client packet and return an OFFER/ACK or no response.
@@ -189,14 +212,15 @@ impl Sessions {
         } else {
             self.settings.lease_seconds
         };
-        let response = dhcp_wire::reply(
-            &request,
-            ReplySettings {
-                address,
-                server: self.settings.server,
-                lease_seconds,
-            },
-        )?;
+        let reply_settings = ReplySettings {
+            address,
+            server: self.settings.server,
+            lease_seconds,
+        };
+        let response = match &self.network {
+            Some(network) => dhcp_wire::reply_with_network(&request, reply_settings, network)?,
+            None => dhcp_wire::reply(&request, reply_settings)?,
+        };
         self.entries
             .retain(|e| e.expires > now && (!replacing || e.identity != identity));
         self.entries.push(Entry {
