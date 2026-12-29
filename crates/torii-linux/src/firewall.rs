@@ -50,6 +50,49 @@ fn render_rules(config: &Config, site_rules: &str) -> Result<String, AddrParseEr
     ))
 }
 
+/// Validate the complete proposed set of IPv4 site prefixes without changing the host.
+///
+/// Include every local and remote LAN prefix, not merely the selected peer.
+/// An empty set is valid and does not authorize or enable any site links. Inputs
+/// must be canonical network CIDRs with prefix lengths from 1 through 30. The
+/// same inputs produce the same error regardless of their order. This check is
+/// not a substitute for authenticating a peer or approving its route.
+///
+/// # Errors
+/// Rejects malformed or noncanonical CIDRs and any identical or nested ranges.
+pub fn validate_site_routes(routes: &[&str]) -> Result<(), String> {
+    // Sort input first so malformed inputs have deterministic precedence.
+    let mut inputs = routes.to_vec();
+    inputs.sort_unstable();
+    let mut prefixes = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let invalid = || format!("invalid site prefix: {input:?}");
+        let (address, prefix) = input.split_once('/').ok_or_else(invalid)?;
+        let address: Ipv4Addr = address.parse().map_err(|_| invalid())?;
+        let prefix: u8 = prefix.parse().map_err(|_| invalid())?;
+        if !(1..=30).contains(&prefix)
+            || network_address(u32::from(address), prefix) != u32::from(address)
+            || input != format!("{address}/{prefix}")
+        {
+            return Err(invalid());
+        }
+        prefixes.push((u32::from(address), prefix));
+    }
+    prefixes.sort_unstable();
+    for ((first, first_prefix), (second, second_prefix)) in
+        prefixes.iter().zip(prefixes.iter().skip(1))
+    {
+        if network_address(*second, *first_prefix) == *first {
+            return Err(format!(
+                "overlapping site prefixes: {}/{first_prefix} and {}/{second_prefix}",
+                Ipv4Addr::from(*first),
+                Ipv4Addr::from(*second)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Render an isolated IPv4 policy for an explicitly authorized site link.
 ///
 /// This is an offline preview; the caller must independently verify Noren's
@@ -74,28 +117,16 @@ pub fn render_site_link(config: &Config, tunnel: &str, remote: &str) -> Result<S
     {
         return Err("invalid site tunnel interface".into());
     }
-    let (address, prefix) = remote.split_once('/').ok_or("expected IPv4 CIDR")?;
-    let address: Ipv4Addr = address.parse().map_err(|_| "invalid remote address")?;
-    let prefix: u8 = prefix.parse().map_err(|_| "invalid remote prefix")?;
-    if !(1..=30).contains(&prefix) {
-        return Err("remote prefix must be between 1 and 30".into());
-    }
-    let remote_network = u32::from(address);
-    if network_address(remote_network, prefix) != remote_network {
-        return Err("remote CIDR must be canonical".into());
-    }
     let local_address: Ipv4Addr = config
         .lan_address()
         .parse()
         .map_err(|_| "invalid LAN address")?;
     let local_prefix = config.lan_prefix();
-    let local_network = network_address(u32::from(local_address), local_prefix);
-    if network_address(remote_network, local_prefix.min(prefix))
-        == network_address(local_network, local_prefix.min(prefix))
-    {
-        return Err("site prefixes overlap".into());
-    }
-    let local = Ipv4Addr::from(local_network);
+    let local = Ipv4Addr::from(network_address(u32::from(local_address), local_prefix));
+    let local_route = format!("{local}/{local_prefix}");
+    validate_site_routes(&[&local_route, remote])?;
+    // Validation ensures the CIDR is canonical and safe to embed in nft syntax.
+    let (address, prefix) = remote.split_once('/').ok_or("invalid remote CIDR")?;
     let lan = config.lan_interface();
     let wan = config.wan_interface();
     let rules = format!(
@@ -141,7 +172,7 @@ mod proofs {
 
 #[cfg(test)]
 mod tests {
-    use super::{network_address, render, render_site_link};
+    use super::{network_address, render, render_site_link, validate_site_routes};
     use crate::parse_config;
 
     const EXAMPLE: &str = include_str!("../assets/gateway.toml");
@@ -264,6 +295,80 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn route_set_rejects_remote_overlap_and_is_order_independent() {
+        let local = "10.1.0.0/16";
+        let remote = "172.16.0.0/16";
+        let nested = "172.16.128.0/17";
+        let expected = validate_site_routes(&[local, remote, nested]).expect_err("remote overlap");
+        assert_eq!(
+            expected,
+            validate_site_routes(&[nested, local, remote]).expect_err("overlap")
+        );
+        assert_eq!(
+            expected,
+            validate_site_routes(&[remote, nested, local]).expect_err("overlap")
+        );
+        assert!(validate_site_routes(&[local, remote, remote]).is_err());
+        assert!(validate_site_routes(&[local, "172.16.0.0/17", "172.16.128.0/17"]).is_ok());
+        assert!(validate_site_routes(&[local, "172.15.0.0/16", remote]).is_ok());
+    }
+
+    #[test]
+    fn route_set_matches_interval_overlap_across_prefix_lengths() {
+        use std::net::Ipv4Addr;
+
+        for first_prefix in 1..=30 {
+            for second_prefix in 1..=30 {
+                for (first_ip, second_ip) in [
+                    (0_u32, 0),
+                    (0, u32::MAX),
+                    (0xac10_0000, 0xac10_8000),
+                    (0xffff_fffc, 0xffff_fff8),
+                ] {
+                    let first_start = network_address(first_ip, first_prefix);
+                    let second_start = network_address(second_ip, second_prefix);
+                    let first_end = first_start | (u32::MAX >> first_prefix);
+                    let second_end = second_start | (u32::MAX >> second_prefix);
+                    let overlaps = first_start <= second_end && second_start <= first_end;
+                    let first = format!("{}/{first_prefix}", Ipv4Addr::from(first_start));
+                    let second = format!("{}/{second_prefix}", Ipv4Addr::from(second_start));
+                    assert_eq!(
+                        validate_site_routes(&[&first, &second]).is_err(),
+                        overlaps,
+                        "{first} {second}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn route_set_canonical_boundaries_and_errors_are_deterministic() {
+        assert!(validate_site_routes(&[]).is_ok());
+        assert!(validate_site_routes(&["0.0.0.0/1", "128.0.0.0/1"]).is_ok());
+        assert!(validate_site_routes(&["255.255.255.252/30"]).is_ok());
+        for invalid in [
+            "0.0.0.0/0",
+            "255.255.255.254/31",
+            "1.2.3.4/32",
+            "10.0.0.1/24",
+            "10.0.0.0/024",
+            "10.0.0.0/+24",
+            "::/24",
+            "",
+            "10.0.0.0/24/1",
+        ] {
+            assert!(validate_site_routes(&[invalid]).is_err(), "{invalid}");
+        }
+        let first = validate_site_routes(&["z", "a"]).expect_err("invalid");
+        assert_eq!(
+            first,
+            validate_site_routes(&["a", "z"]).expect_err("invalid")
+        );
+        assert!(first.contains('a'));
     }
 
     #[test]

@@ -11,13 +11,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         source.to_owned()
     };
     let config = torii::parse_config(&text).map_err(io::Error::other)?;
+    // Validate the entire fixed proposed set before the fixture can activate it.
+    let routes = ["192.168.10.0/24", "192.168.20.0/24"];
+    torii::firewall::validate_site_routes(&routes).map_err(io::Error::other)?;
     let rules = match mode.as_str() {
         "a-base" | "b-base" => torii::firewall::render(&config).map_err(io::Error::other)?,
-        "a-site" => torii::firewall::render_site_link(&config, "noren0", "192.168.20.0/24")
+        "a-site" => torii::firewall::render_site_link(&config, "noren0", routes[1])
             .map_err(io::Error::other)?,
-        "b-site" => torii::firewall::render_site_link(&config, "noren0", "192.168.10.0/24")
+        "b-site" => torii::firewall::render_site_link(&config, "noren0", routes[0])
             .map_err(io::Error::other)?,
         "overlap-check" => {
+            let remote_overlap = [routes[0], routes[1], "192.168.20.0/25"];
+            if torii::firewall::validate_site_routes(&remote_overlap).is_ok() {
+                return Err(io::Error::other("remote overlap accepted").into());
+            }
             for remote in ["192.168.10.0/24", "192.168.0.0/16", "192.168.10.0/25"] {
                 if torii::firewall::render_site_link(&config, "noren0", remote).is_ok() {
                     return Err(io::Error::other("overlap accepted").into());
