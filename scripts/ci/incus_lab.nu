@@ -5,9 +5,10 @@ export const INCUS_VERSION = "6.0.0-1ubuntu0.3"
 export const ADGUARD_VERSION = "v1.0.2"
 # GitHub release asset digest, published by AdGuard at the v1.0.2 release API.
 export const ADGUARD_SHA256 = "65272303eebdbf85f12a752e3c6e779c2761aa77f98ee03f9ff20134314fec2c"
-# Exact Debian 12 amd64 container image used by successful run 50649297595.
-# The upstream image stream may expire old fingerprints; update deliberately.
-export const IMAGE_FINGERPRINT = "223ea0c5c173ea8457565b3251f2df0152b1d39307d7a27167e4bc6ba5b550ea"
+# Debian 12/bookworm amd64 default container, 20261230_05:24, root.tar.xz.
+# The first-party SimpleStreams index's combined_rootxz_sha256; see docs/incus.md.
+# The upstream stream expires old fingerprints; update deliberately, never by alias.
+export const IMAGE_FINGERPRINT = "eea3476fe431d1213e72200e088aea3eebf1f8fe57675d9365a999c99c4fe298"
 export const BRIDGE_ADDRESS = "10.247.83.1"
 export const APP_ADDRESS = "10.247.83.10"
 

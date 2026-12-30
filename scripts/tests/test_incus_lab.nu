@@ -47,6 +47,12 @@ def "test image pin: accepts only reviewed fingerprint" [] {
     assert ((try { pinned_fingerprint ""; false } catch { true }))
 }
 
+def "test image pin: rejects the retired Debian image" [] {
+    let retired = "223ea0c5c173ea8457565b3251f2df0152b1d39307d7a27167e4bc6ba5b550ea"
+    assert ($IMAGE_FINGERPRINT != $retired)
+    assert ((try { pinned_fingerprint $"Fingerprint: ($retired)\n"; false } catch { true }))
+}
+
 def "test uid map: rejects privileged or malformed containers" [] {
     assert (unprivileged_uid_map "0 100000 65536\n")
     assert not (unprivileged_uid_map "0 0 4294967295")
