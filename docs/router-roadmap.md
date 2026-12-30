@@ -26,7 +26,7 @@ The existing implementation is divided into `torii-config` (validated configurat
 ## Current foundations
 
 - **Gateway:** Namespace-only firewall executor and [experimental apply coordinator](transactions.md). A lab-only adapter demonstrated deadline-driven restoration of forwarding in the same topology in [hosted Linux run 50867611122](https://github.com/Dodai-Tech/torii/actions/runs/50867611122). Confirmation is not durable and no independent watchdog exists.
-- **IPv4 services:** Read-only Linux NIC inventory and [DHCP sessions with a bounded datagram bridge and loopback UDP harness](dhcp.md). OFFER and ACK can include a validated subnet mask, router, and explicitly configured DNS. No LAN listener or WAN DHCP client.
+- **IPv4 services:** Read-only Linux NIC inventory and [DHCP sessions with a bounded datagram bridge and loopback UDP harness](dhcp.md). OFFER and ACK can include a validated subnet mask, router, and explicitly configured DNS. Matching active leases can renew through the offline session API. No LAN listener or WAN DHCP client.
 - **Platform:** [Protobuf status contract](gateway-status.md) without a transport, [read-only Fusuma catalog prototype](console-apps.md), and [offline Incus lifecycle planning](incus.md).
 
 ## Remaining roadmap
