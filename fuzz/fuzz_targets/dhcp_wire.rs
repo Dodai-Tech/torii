@@ -9,7 +9,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(request) = parse(data) {
         assert_eq!(parse(data), Ok(request));
         let settings = ReplySettings {
-            address: request.requested_address.unwrap_or(Ipv4Addr::new(192, 168, 1, 2)),
+            address: request.client_address.or(request.requested_address).unwrap_or(Ipv4Addr::new(192, 168, 1, 2)),
             server: request.selected_server.unwrap_or(Ipv4Addr::new(192, 168, 1, 1)),
             lease_seconds: 3600,
         };

@@ -40,7 +40,7 @@ impl DatagramBridge {
     /// The caller must enforce trusted LAN-interface ingress and direct-client
     /// UDP source port 68 before invoking this method. The method rejects
     /// relayed or unsupported packet forms via the codec, and requests without
-    /// the broadcast flag. No response is sent. Callers must also scope egress
+    /// the broadcast flag, and bound requests regardless of that flag. No response is sent. Callers must also scope egress
     /// to the same LAN; routing a limited broadcast is not an interface check.
     ///
     /// # Errors
@@ -53,7 +53,7 @@ impl DatagramBridge {
         now: u64,
     ) -> Result<Option<BroadcastReply>, SessionError> {
         let request = dhcp_wire::parse(packet)?;
-        if !request.broadcast {
+        if !request.broadcast || request.kind == dhcp_wire::Kind::BoundRequest {
             return Err(SessionError::Packet);
         }
         Ok(self

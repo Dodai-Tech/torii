@@ -1,7 +1,7 @@
-//! Bounded, offline DHCPv4 codec for direct Ethernet discovery and selection.
+//! Bounded, offline DHCPv4 codec for direct Ethernet requests.
 //!
-//! This narrow codec is not a DHCP server. It does not allocate addresses,
-//! persist leases, send packets, handle relays, renewals, or enforce policy.
+//! This narrow codec does not allocate or persist leases, send packets, handle
+//! relays, distinguish renewal from rebinding, or enforce policy.
 
 use std::net::Ipv4Addr;
 
@@ -19,6 +19,9 @@ pub enum Kind {
     Discover,
     /// A client is selecting a particular server and offered address.
     SelectingRequest,
+    /// A direct REQUEST with nonzero ciaddr and no server or requested-IP option.
+    /// Destination metadata is needed to distinguish renewal from rebinding.
+    BoundRequest,
 }
 
 /// A validated, supported client packet. Data is borrowed from the input.
@@ -32,6 +35,8 @@ pub struct Request<'a> {
     pub broadcast: bool,
     /// Supported DHCP state.
     pub kind: Kind,
+    /// Nonzero client address for a bound REQUEST, otherwise absent.
+    pub client_address: Option<Ipv4Addr>,
     /// Requested address, if the client provided one.
     pub requested_address: Option<Ipv4Addr>,
     /// Server selected by a REQUEST; absent for DISCOVER.
@@ -67,9 +72,10 @@ fn addr(value: &[u8]) -> Result<Ipv4Addr, PacketError> {
 
 /// Parse an untrusted UDP payload into a supported direct-client request.
 ///
-/// Relay agents, overloaded option fields, DHCP renewal/rebinding, other
-/// message types, repeated meaningful options and nonzero data after END are
-/// rejected. Unknown, well-formed options are ignored; they are not authorized.
+/// Relay agents, overloaded option fields, unsupported message types, repeated
+/// meaningful options and nonzero data after END are rejected. A bound REQUEST
+/// is distinguished by ciaddr and options, not by trusted destination metadata.
+/// Unknown, well-formed options are ignored; they are not authorized.
 ///
 /// # Errors
 /// Returns [`PacketError`] for malformed, ambiguous, or unsupported packets.
@@ -81,7 +87,7 @@ pub fn parse(packet: &[u8]) -> Result<Request<'_>, PacketError> {
     if fixed.get(..4) != Some(&[1, 1, 6, 0])
         || fixed.get(236..240) != Some(&COOKIE)
         || fixed
-            .get(12..28)
+            .get(16..28)
             .ok_or(PacketError)?
             .iter()
             .any(|byte| *byte != 0)
@@ -106,6 +112,12 @@ pub fn parse(packet: &[u8]) -> Result<Request<'_>, PacketError> {
         .try_into()
         .map_err(|_| PacketError)?;
     let broadcast = fixed.get(10) == Some(&128);
+    let client_raw = fixed.get(12..16).ok_or(PacketError)?;
+    let client_address = if client_raw == [0, 0, 0, 0] {
+        None
+    } else {
+        Some(addr(client_raw)?)
+    };
     let (mut message, mut requested, mut server, mut client) = (None, None, None, None);
     let mut options = packet.get(HEADER..).ok_or(PacketError)?;
     let mut ended = false;
@@ -135,9 +147,10 @@ pub fn parse(packet: &[u8]) -> Result<Request<'_>, PacketError> {
     if !ended || options.iter().any(|byte| *byte != 0) {
         return Err(PacketError);
     }
-    let kind = match (message, requested, server) {
-        (Some(1), _, None) => Kind::Discover,
-        (Some(3), Some(_), Some(_)) => Kind::SelectingRequest,
+    let kind = match (message, requested, server, client_address) {
+        (Some(1), _, None, None) => Kind::Discover,
+        (Some(3), Some(_), Some(_), None) => Kind::SelectingRequest,
+        (Some(3), None, None, Some(_)) => Kind::BoundRequest,
         _ => return Err(PacketError),
     };
     Ok(Request {
@@ -145,6 +158,7 @@ pub fn parse(packet: &[u8]) -> Result<Request<'_>, PacketError> {
         mac,
         broadcast,
         kind,
+        client_address,
         requested_address: requested,
         selected_server: server,
         client_identifier: client,
@@ -232,7 +246,7 @@ impl NetworkOptions {
     }
 }
 
-/// Encode an OFFER for DISCOVER or an ACK for a selecting REQUEST.
+/// Encode an OFFER for DISCOVER or an ACK for a supported REQUEST.
 ///
 /// The result is padded to at least 300 bytes, at most 513 bytes, and echoes
 /// any client identifier. It is not sent or persisted;
@@ -281,6 +295,10 @@ fn reply_inner(
         || (request.kind == Kind::SelectingRequest
             && (request.requested_address != Some(settings.address)
                 || request.selected_server != Some(settings.server)))
+        || (request.kind == Kind::BoundRequest
+            && (request.client_address != Some(settings.address)
+                || request.requested_address.is_some()
+                || request.selected_server.is_some()))
     {
         return Err(PacketError);
     }
@@ -290,12 +308,15 @@ fn reply_inner(
     if request.broadcast {
         packet[10] = 128;
     }
+    if request.kind == Kind::BoundRequest {
+        packet[12..16].copy_from_slice(&settings.address.octets());
+    }
     packet[16..20].copy_from_slice(&settings.address.octets());
     packet[28..34].copy_from_slice(&request.mac);
     packet[236..240].copy_from_slice(&COOKIE);
     let kind = match request.kind {
         Kind::Discover => 2,
-        Kind::SelectingRequest => 5,
+        Kind::SelectingRequest | Kind::BoundRequest => 5,
     };
     packet.extend_from_slice(&[53, 1, kind, 54, 4]);
     packet.extend_from_slice(&settings.server.octets());

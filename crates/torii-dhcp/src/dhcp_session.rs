@@ -68,6 +68,7 @@ enum Phase {
 struct Entry {
     identity: Vec<u8>,
     xid: [u8; 4],
+    renewal_xid: Option<[u8; 4]>,
     address: Ipv4Addr,
     expires: u64,
     phase: Phase,
@@ -129,9 +130,11 @@ impl Sessions {
     /// Process one direct-client packet and return an OFFER/ACK or no response.
     ///
     /// The caller supplies monotonically nondecreasing seconds. Offers and
-    /// leases expire at their deadline. Retransmitted REQUESTs do not extend a
-    /// committed lease. A different transaction for an active identity is
-    /// ignored, as are unknown selections and selections of another server.
+    /// leases expire at their deadline. Selecting retransmissions do not extend
+    /// a lease; a matching bound request with a new transaction extends it.
+    /// A retransmission of the most recent bound transaction does not extend it.
+    /// Older transaction IDs are not retained, so this is not replay protection.
+    /// Unknown identities, addresses and selections of another server are ignored.
     /// Capacity is shared between offers and leases; exhaustion is a no-op.
     ///
     /// # Errors
@@ -153,13 +156,13 @@ impl Sessions {
             .entries
             .iter()
             .find(|e| e.identity == identity && e.expires > now);
-        let (address, expires, phase, replacing) = match request.kind {
+        let (address, expires, phase, replacing, selection_xid, renewal_xid) = match request.kind {
             Kind::Discover => {
                 if let Some(e) = entry {
                     if e.xid != request.xid || e.phase != Phase::Offered {
                         return Ok(None);
                     }
-                    (e.address, e.expires, Phase::Offered, true)
+                    (e.address, e.expires, Phase::Offered, true, e.xid, None)
                 } else {
                     if self.entries.iter().filter(|e| e.expires > now).count()
                         >= self.settings.capacity
@@ -185,7 +188,7 @@ impl Sessions {
                     let expires = now
                         .checked_add(u64::from(self.settings.offer_seconds))
                         .ok_or(SessionError::InvalidSettings)?;
-                    (address, expires, Phase::Offered, false)
+                    (address, expires, Phase::Offered, false, request.xid, None)
                 }
             }
             Kind::SelectingRequest => {
@@ -204,7 +207,36 @@ impl Sessions {
                     now.checked_add(u64::from(self.settings.lease_seconds))
                         .ok_or(SessionError::InvalidSettings)?
                 };
-                (e.address, expires, Phase::Committed, true)
+                (
+                    e.address,
+                    expires,
+                    Phase::Committed,
+                    true,
+                    e.xid,
+                    e.renewal_xid,
+                )
+            }
+            Kind::BoundRequest => {
+                let Some(e) = entry else {
+                    return Ok(None);
+                };
+                if e.phase != Phase::Committed || request.client_address != Some(e.address) {
+                    return Ok(None);
+                }
+                let expires = if e.renewal_xid == Some(request.xid) {
+                    e.expires
+                } else {
+                    now.checked_add(u64::from(self.settings.lease_seconds))
+                        .ok_or(SessionError::InvalidSettings)?
+                };
+                (
+                    e.address,
+                    expires,
+                    Phase::Committed,
+                    true,
+                    e.xid,
+                    Some(request.xid),
+                )
             }
         };
         let lease_seconds = if phase == Phase::Committed {
@@ -225,7 +257,8 @@ impl Sessions {
             .retain(|e| e.expires > now && (!replacing || e.identity != identity));
         self.entries.push(Entry {
             identity,
-            xid: request.xid,
+            xid: selection_xid,
+            renewal_xid,
             address,
             expires,
             phase,
