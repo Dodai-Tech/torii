@@ -1,5 +1,6 @@
 #!/usr/bin/env nu
-# Disposable GitHub-hosted Ubuntu VM only. No Torii networking is applied.
+# Disposable GitHub-hosted Ubuntu VM only. Torii networking is namespace-only.
+use forwarding_lab.nu [names setup_commands sentinel_commands cleanup_commands]
 
 export const INCUS_VERSION = "6.0.0-1ubuntu0.3"
 export const ADGUARD_VERSION = "v1.0.2"
@@ -93,7 +94,43 @@ def address_app [name: string] {
     ^sudo -n incus exec $name -- ip address replace $"($APP_ADDRESS)/24" dev eth0
 }
 
-def lab [name: string, temp: string] {
+# Fixed tests from the forwarding fixture; no operator-supplied commands.
+def checked_root [command: list] {
+    let args = ($command | each {|arg| $arg | into string })
+    let result = (do { ^sudo -n ...$args } | complete)
+    if $result.exit_code != 0 { error make {msg: $"command failed: ($args | str join ' ')\n($result.stderr)"} }
+    $result.stdout
+}
+
+# The explicit WAN route makes denial meaningful; removing it makes the
+# LAN-to-WAN roundtrip depend on masquerading. No host route is touched.
+export def wan_probe_commands [n: record] {
+    {
+        add: [ip -n $n.wan route add 192.168.10.0/24 via 198.18.0.1],
+        probe: [ip netns exec $n.wan ping -n -c 1 -W 2 192.168.10.2],
+        remove: [ip -n $n.wan route del 192.168.10.0/24 via 198.18.0.1],
+    }
+}
+
+def forwarding_checks [n: record] {
+    let commands = (wan_probe_commands $n)
+    # Check both sides are reachable independently before testing denial.
+    checked_root [ip netns exec $n.wan ping -n -c 1 -W 2 198.18.0.1] | ignore
+    checked_root [ip netns exec $n.gateway ping -n -c 1 -W 2 192.168.10.2] | ignore
+    checked_root $commands.add | ignore
+    let blocked = (do { ^sudo -n ...$commands.probe } | complete)
+    if $blocked.exit_code != 1 { error make {msg: $"unsolicited WAN ping was not blocked (exit ($blocked.exit_code)): ($blocked.stderr)"} }
+    checked_root $commands.remove | ignore
+    for command in (sentinel_commands $n) { checked_root $command | ignore }
+}
+
+def install_dependencies [] {
+    # Pin Incus; apt verifies signed repository metadata on the disposable VM.
+    ^sudo -n apt-get -o Acquire::Retries=5 update -qq
+    ^sudo -n apt-get -o Acquire::Retries=5 install -y --no-install-recommends $"incus=($INCUS_VERSION)" dnsutils dnsmasq-base btrfs-progs nftables iproute2 iputils-ping
+}
+
+def lab [name: string, temp: string, topology: record] {
     let archive = ($temp | path join adguard.tar.gz)
     let binary = ($temp | path join AdGuardHome)
     let unit = ($temp | path join torii-adguard.service)
@@ -105,9 +142,6 @@ def lab [name: string, temp: string] {
     ^tar -xOzf $archive ./AdGuardHome/AdGuardHome | save --raw $binary
     unit_file | save --raw $unit
 
-    # Pin an Ubuntu Noble package version; apt verifies the signed repository.
-    ^sudo -n apt-get -o Acquire::Retries=5 update -qq
-    ^sudo -n apt-get -o Acquire::Retries=5 install -y --no-install-recommends $"incus=($INCUS_VERSION)" dnsutils dnsmasq-base btrfs-progs
     ^sudo -n incus admin init --minimal
     let instances = (^sudo -n incus list --format=json | from json)
     if not ($instances | is-empty) { error make {msg: "Incus is not empty; refusing to run"} }
@@ -141,15 +175,21 @@ def lab [name: string, temp: string] {
     let rewrite = ({domain: "fixture.torii.test", answer: "192.0.2.42"} | to json -r)
     ^curl --noproxy '*' -fsS --max-time 10 -u $"torii-lab:($password)" -H 'Content-Type: application/json' --data $rewrite $"http://($APP_ADDRESS):3001/control/rewrite/add" | ignore
     check_dns
+    forwarding_checks $topology
+    print 'incus_forwarding_before_stop=passed'
     ^sudo -n incus stop $name --force
     let stopped = (do { ^dig +short +tries=1 +time=2 $"@($APP_ADDRESS)" fixture.torii.test A } | complete)
     if $stopped.exit_code == 0 { error make {msg: "DNS unexpectedly answered after container stop"} }
+    forwarding_checks $topology
+    print 'incus_forwarding_while_stopped=passed'
     ^sudo -n incus start $name
     address_app $name
     wait_systemd $name
     ^sudo -n incus exec $name -- systemctl restart torii-adguard.service
     wait_http $"http://($APP_ADDRESS):3001/"
     check_dns
+    forwarding_checks $topology
+    print 'incus_forwarding_after_restart=passed'
     print -e "AdGuard DNS rewrite succeeded before stop and after restart."
 }
 
@@ -186,12 +226,38 @@ def main [] {
     if $installed.exit_code == 0 { error make {msg: "Incus already installed; disposable fresh runner required"} }
     let bridge = $"t($env.GITHUB_RUN_ID | str substring 0..7)($env.GITHUB_RUN_ATTEMPT)"
     let temp = (^mktemp -d | str trim)
-    let result = (try { lab $name $temp; null } catch {|err| $err })
+    let root = ($env.CURRENT_FILE | path dirname | path join .. .. | path expand)
+    let topology = (names (random uuid | str substring 0..7))
+    mut created = []
+    let result = (try {
+        cd $root
+        ^cargo build --locked
+        let preview = (do { ^./target/debug/torii firewall-preview ($root | path join examples gateway.toml) } | complete)
+        if $preview.exit_code != 0 { error make {msg: $"Torii preview failed: ($preview.stderr)"} }
+        install_dependencies
+        for ns in [$topology.gateway $topology.lan $topology.wan] {
+            checked_root [ip netns add $ns] | ignore
+            $created = ($created | append $ns)
+        }
+        for command in (setup_commands $topology) { checked_root $command | ignore }
+        let applied = ($preview.stdout | ^sudo -n ip netns exec $topology.gateway nft -f - | complete)
+        if $applied.exit_code != 0 { error make {msg: $"Torii preview apply failed: ($applied.stderr)"} }
+        lab $name $temp $topology
+        null
+    } catch {|err| $err })
+    mut cleanup_errors = []
+    for command in (cleanup_commands $created) {
+        let args = ($command | each {|arg| $arg | into string })
+        let removed = (do { ^sudo -n ...$args } | complete)
+        if $removed.exit_code != 0 { $cleanup_errors = ($cleanup_errors | append $"($args.3): ($removed.stderr)") }
+    }
     # Names are derived only from validated run IDs; cleanup never deletes unrelated instances.
     let removed_instance = cleanup_resource instance $name
     let removed_network = cleanup_resource network $bridge
     let removed_pool = cleanup_resource storage $name
     rm -rf $temp
+    let lab_error = if $result == null { "none" } else { $result.msg }
+    if not ($cleanup_errors | is-empty) { error make {msg: $"namespace cleanup failed: ($cleanup_errors | str join '; '); lab error: ($lab_error)"} }
     if $result != null { error make {msg: $"lab failed: ($result.msg)"} }
     if not $removed_instance or not $removed_network or not $removed_pool { error make {msg: "cleanup failed"} }
 }

@@ -18,7 +18,7 @@ jobs:
       - uses: hustcer/setup-nu@v3
         with:
           version: "0.116.1"
-      - name: Run disposable Incus AdGuard smoke lab
+      - name: Run disposable Incus AdGuard and forwarding coexistence lab
         run: nu scripts/ci/incus_lab.nu
 
   forwarding-lab:

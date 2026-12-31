@@ -1,7 +1,8 @@
 #!/usr/bin/env nu
 use std/assert
 use runner.nu *
-use ../ci/incus_lab.nu [guard instance_name fingerprint pinned_fingerprint digest_matches unprivileged_uid_map contains_resource ADGUARD_SHA256 IMAGE_FINGERPRINT]
+use ../ci/incus_lab.nu [guard instance_name fingerprint pinned_fingerprint digest_matches unprivileged_uid_map contains_resource wan_probe_commands ADGUARD_SHA256 IMAGE_FINGERPRINT]
+use ../ci/forwarding_lab.nu [names sentinel_commands cleanup_commands]
 
 def valid_runner [] {
     {GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_dispatch", RUNNER_ENVIRONMENT: "github-hosted", RUNNER_OS: "Linux", RUNNER_ARCH: "X64", GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "1"}
@@ -65,6 +66,27 @@ def "test cleanup: match only exact owned resource" [] {
     assert (contains_resource $resources "torii-lab-123-1")
     assert not (contains_resource $resources "torii-lab-123")
     assert not (contains_resource [] "torii-lab-123-1")
+}
+
+def "test coexistence: WAN route and probes stay in fixed namespaces" [] {
+    let n = (names abc123)
+    let c = (wan_probe_commands $n)
+    assert equal $c.add [ip -n tw-abc123 route add 192.168.10.0/24 via 198.18.0.1]
+    assert equal $c.probe [ip netns exec tw-abc123 ping -n -c 1 -W 2 192.168.10.2]
+    assert equal $c.remove [ip -n tw-abc123 route del 192.168.10.0/24 via 198.18.0.1]
+    assert equal (sentinel_commands $n | length) 2
+    assert equal (cleanup_commands [$n.gateway $n.lan $n.wan]) [[ip netns del tw-abc123] [ip netns del tl-abc123] [ip netns del tg-abc123]]
+}
+
+def "test coexistence: check same topology at all lifecycle stages" [] {
+    let source = (open --raw ($env.CURRENT_FILE | path dirname | path join .. ci incus_lab.nu))
+    let before = ($source | str index-of "incus_forwarding_before_stop=passed")
+    let stop = ($source | str index-of '^sudo -n incus stop $name --force')
+    let stopped = ($source | str index-of "incus_forwarding_while_stopped=passed")
+    let restart = ($source | str index-of '^sudo -n incus start $name' --end)
+    let after = ($source | str index-of "incus_forwarding_after_restart=passed")
+    assert ($before < $stop and $stop < $stopped and $stopped < $restart and $restart < $after)
+    assert equal ($source | split row 'forwarding_checks $topology' | length) 4
 }
 
 def main [] { run-tests }
