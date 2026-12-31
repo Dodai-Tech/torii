@@ -36,8 +36,11 @@ def run-lab [server: string] {
     let log = ($dir | path join server.log)
     let client = ($dir | path join client.log)
     let result_file = ($dir | path join result)
+    let renew_file = ($dir | path join renewal)
+    let client_pid = ($dir | path join client.pid)
     let hook = ($dir | path join hook.nu)
-    let hook_body = 'def main [event: string] { if $event == "bound" { [$env.ip $env.subnet $env.router $env.dns] | str join "|" | save --force $env.TORII_DHCP_RESULT } }'
+    # The disposable client needs its acquired address for unicast renewal.
+    let hook_body = 'def main [event: string] { if $event == "bound" { ^ip addr replace $"($env.ip)/24" dev $env.interface; if $env.LAST_EXIT_CODE != 0 { exit 1 }; [$env.ip $env.subnet $env.router $env.dns] | str join "|" | save --force $env.TORII_DHCP_RESULT }; if $event == "renew" { [$env.ip $env.subnet $env.router $env.dns] | str join "|" | save --force $env.TORII_DHCP_RENEW } }'
     [$"#!($nu.current-exe)" $hook_body] | str join (char newline) | save $hook
     checked [chmod 700 $hook] | ignore
     mut created = []
@@ -64,14 +67,35 @@ def run-lab [server: string] {
         require (not ($result_file | path exists)) 'unrelated interface received a bound callback'
         require (not ((open --raw $log) | str contains 'dhcp_lab_reply')) 'server responded on unrelated interface'
         print 'dhcp_lab_other_interface_denied=passed'
-        let right = (with-env {TORII_DHCP_RESULT: $result_file} { do { ^ip netns exec $names.lan timeout 15s busybox udhcpc -f -q -n -t 5 -T 2 -B -i eth0 -s $hook } | complete })
-        $"($right.stdout)\n($right.stderr)" | save --force $client
-        require ($right.exit_code == 0) 'real DHCP client did not obtain a lease'
-        require ($result_file | path exists) 'client did not report bound state'
+        $jobs = ($jobs | append (job spawn {
+            with-env {TORII_DHCP_RESULT: $result_file, TORII_DHCP_RENEW: $renew_file} {
+                ^ip netns exec $names.lan busybox udhcpc -f -n -t 5 -T 2 -B -i eth0 -p $client_pid -s $hook out+err> $client
+            }
+        }))
+        mut bound = false
+        for _ in 0..149 {
+            if ($result_file | path exists) and ($client_pid | path exists) { $bound = true; break }
+            sleep 100ms
+        }
+        require $bound 'real DHCP client did not obtain a lease'
         let lease = (open --raw $result_file | str trim)
         require ($lease == '192.168.10.20|255.255.255.0|192.168.10.1|192.168.10.53') $"unexpected DHCP client options: ($lease)"
         require (((open --raw $log | split row 'dhcp_lab_reply' | length) - 1) >= 2) 'server did not send OFFER and ACK'
         print 'dhcp_lab_client_offer_ack_options=passed'
+        # udhcpc documents SIGUSR1 as an immediate renew request. The client
+        # has configured its address and unicasts to the selected server.
+        let pid = (open --raw $client_pid | str trim)
+        require ($pid =~ '^[0-9]+$') 'invalid DHCP client PID'
+        checked [kill -USR1 $pid] | ignore
+        mut renewed = false
+        for _ in 0..149 {
+            if ($renew_file | path exists) { $renewed = true; break }
+            sleep 100ms
+        }
+        require $renewed 'real DHCP client did not renew'
+        require ((open --raw $renew_file | str trim) == $lease) 'renewal options differ'
+        require (((open --raw $log | split row 'dhcp_lab_reply' | length) - 1) >= 3) 'server did not send renewal ACK'
+        print 'dhcp_lab_client_unicast_renewal=passed'
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {

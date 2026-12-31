@@ -64,6 +64,69 @@ impl DatagramBridge {
                 destination: SocketAddrV4::new(Ipv4Addr::BROADCAST, CLIENT_PORT),
             }))
     }
+
+    // Trusted metadata is supplied by the Linux socket, never by the packet.
+    // Reject unsupported forms before allowing Sessions to advance its clock.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn handle_scoped(
+        &mut self,
+        packet: &[u8],
+        now: u64,
+        ingress: Ingress,
+    ) -> Result<Option<ScopedReply>, SessionError> {
+        if u32::try_from(ingress.received_index) != Ok(ingress.index)
+            || ingress.index == 0
+            || ingress.local != ingress.gateway
+            || ingress.peer.port() != CLIENT_PORT
+        {
+            return Err(SessionError::Packet);
+        }
+        if allowed_ingress(
+            ingress.peer,
+            ingress.received_index,
+            ingress.index,
+            ingress.destination,
+            ingress.local,
+            ingress.gateway,
+        ) {
+            return Ok(self.handle(packet, now)?.map(|reply| ScopedReply {
+                packet: reply.packet,
+                destination: reply.destination,
+            }));
+        }
+        let request = dhcp_wire::parse(packet)?;
+        if ingress.destination != ingress.gateway
+            || request.kind != dhcp_wire::Kind::BoundRequest
+            || request.client_address != Some(*ingress.peer.ip())
+        {
+            return Err(SessionError::Packet);
+        }
+        Ok(self
+            .sessions
+            .handle(packet, now)?
+            .map(|packet| ScopedReply {
+                packet,
+                destination: ingress.peer,
+            }))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ScopedReply {
+    pub(crate) packet: Vec<u8>,
+    pub(crate) destination: SocketAddrV4,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ingress {
+    pub(crate) peer: SocketAddrV4,
+    pub(crate) received_index: i32,
+    pub(crate) index: u32,
+    pub(crate) destination: Ipv4Addr,
+    pub(crate) local: Ipv4Addr,
+    pub(crate) gateway: Ipv4Addr,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -166,6 +229,130 @@ impl LoopbackHarness {
 #[cfg(test)]
 mod ingress_tests {
     use super::*;
+
+    fn packet(mac: u8, xid: u8, address: Option<u8>, options: &[u8]) -> Vec<u8> {
+        let mut p = vec![0; 240];
+        p[..4].copy_from_slice(&[1, 1, 6, 0]);
+        p[7] = xid;
+        p[28..34].copy_from_slice(&[2, 0, 0, 0, 0, mac]);
+        if let Some(address) = address {
+            p[12..16].copy_from_slice(&[192, 168, 10, address]);
+        } else {
+            p[10] = 128;
+        }
+        p[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        p.extend_from_slice(options);
+        p
+    }
+
+    #[test]
+    fn scoped_renewal_requires_metadata_identity_and_active_committed_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::dhcp::Pool;
+        use crate::dhcp_session::Settings;
+        let config =
+            torii_config::parse_config(include_str!("../../torii-config/assets/gateway.toml"))?;
+        let gateway = Ipv4Addr::new(192, 168, 10, 1);
+        let client = Ipv4Addr::new(192, 168, 10, 2);
+        let pool = Pool::from_gateway(&config, client, client)?;
+        let sessions = Sessions::new(
+            pool,
+            Settings {
+                server: gateway,
+                capacity: 1,
+                offer_seconds: 10,
+                lease_seconds: 60,
+            },
+        )?;
+        let mut bridge = DatagramBridge::new(sessions);
+        let mut ingress = Ingress {
+            peer: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68),
+            received_index: 3,
+            index: 3,
+            destination: Ipv4Addr::BROADCAST,
+            local: gateway,
+            gateway,
+        };
+        let discover = packet(1, 1, None, &[53, 1, 1, 255]);
+        let select = packet(
+            1,
+            1,
+            None,
+            &[
+                53, 1, 3, 50, 4, 192, 168, 10, 2, 54, 4, 192, 168, 10, 1, 255,
+            ],
+        );
+        let renew = packet(1, 2, Some(2), &[53, 1, 3, 255]);
+        assert!(bridge.handle_scoped(&discover, 0, ingress)?.is_some());
+        ingress.peer = SocketAddrV4::new(client, 68);
+        ingress.destination = gateway;
+        assert!(bridge.handle_scoped(&renew, 1, ingress)?.is_none()); // offer alone is not a lease
+        ingress.peer = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68);
+        ingress.destination = Ipv4Addr::BROADCAST;
+        assert!(bridge.handle_scoped(&select, 1, ingress)?.is_some());
+        ingress.peer = SocketAddrV4::new(client, 68);
+        ingress.destination = gateway;
+        // Every invalid admission at time 100 must be rejected before clock mutation.
+        for invalid in [
+            Ingress {
+                received_index: 4,
+                ..ingress
+            },
+            Ingress {
+                index: 0,
+                received_index: 0,
+                ..ingress
+            },
+            Ingress {
+                local: Ipv4Addr::LOCALHOST,
+                ..ingress
+            },
+            Ingress {
+                destination: Ipv4Addr::BROADCAST,
+                ..ingress
+            },
+            Ingress {
+                destination: Ipv4Addr::new(192, 168, 10, 99),
+                ..ingress
+            },
+            Ingress {
+                peer: SocketAddrV4::new(client, 67),
+                ..ingress
+            },
+            Ingress {
+                peer: SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 3), 68),
+                ..ingress
+            },
+        ] {
+            assert_eq!(
+                bridge.handle_scoped(&renew, 100, invalid),
+                Err(SessionError::Packet)
+            );
+        }
+        let mut relay = renew.clone();
+        relay[24] = 1;
+        assert_eq!(
+            bridge.handle_scoped(&relay, 100, ingress),
+            Err(SessionError::Packet)
+        );
+        assert_eq!(
+            bridge.handle_scoped(&discover, 100, ingress),
+            Err(SessionError::Packet)
+        );
+        assert!(
+            bridge
+                .handle_scoped(&packet(9, 2, Some(2), &[53, 1, 3, 255]), 2, ingress)?
+                .is_none()
+        );
+        let ack = bridge
+            .handle_scoped(&renew, 3, ingress)?
+            .ok_or("missing ack")?;
+        assert_eq!(ack.destination, SocketAddrV4::new(client, 68));
+        assert_eq!(&ack.packet[12..20], &[192, 168, 10, 2, 192, 168, 10, 2]);
+        assert_eq!(ack.packet[242], 5);
+        assert!(bridge.handle_scoped(&renew, 63, ingress)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn ingress_requires_direct_port_interface_destination_and_local_address() {

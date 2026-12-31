@@ -1,8 +1,8 @@
-//! Opt-in Linux DHCP broadcast adapter. Experimental; not a lease authority.
+//! Opt-in Linux DHCP adapter. Experimental; not a lease authority.
 //!
 //! Binds UDP/67 to a specified interface, receives `IP_PKTINFO`, rejects all
-//! input except broadcasts arriving on that interface from UDP/68, and sends
-//! replies only as limited broadcasts on the same interface. Callers must
+//! input except scoped direct broadcasts and unicast renewals from UDP/68,
+//! and scopes replies to the same interface. Callers must
 //! provide valid in-memory sessions, monotonic time and an isolated environment.
 //! No service is started automatically.
 
@@ -17,7 +17,7 @@ use nix::sys::socket::{
     bind, recvmsg, sendmsg, setsockopt, socket, sockopt,
 };
 
-use crate::dhcp_runtime::{DatagramBridge, allowed_ingress};
+use crate::dhcp_runtime::{DatagramBridge, Ingress};
 use crate::dhcp_session::{SessionError, Sessions};
 use crate::dhcp_wire::MAX_PACKET_BYTES;
 
@@ -86,10 +86,11 @@ impl LinuxTransport {
         })
     }
 
-    /// Receive one datagram and possibly send one scoped broadcast response.
+    /// Receive one datagram and possibly send one scoped response.
     ///
     /// Only limited-broadcast DISCOVER and selecting REQUEST from source
-    /// `0.0.0.0:68` are supported; bound renewals and relays are rejected. The
+    /// `0.0.0.0:68`, and bound requests unicast to the gateway from their
+    /// `ciaddr:68`, are supported. Broadcast rebinding and relays are rejected. The
     /// configured gateway must be the incoming interface's selected local
     /// address. Session changes can precede a send error; lease state is memory
     /// only and must not be used as a production authority.
@@ -130,18 +131,18 @@ impl LinuxTransport {
             .flags
             .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC)
             || len > MAX_PACKET_BYTES
-            || !allowed_ingress(
-                peer.into(),
-                info.ipi_ifindex,
-                self.index,
-                Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes()),
-                Ipv4Addr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()),
-                self.gateway,
-            )
         {
             return Ok(Outcome::Dropped);
         }
-        let reply = match self.bridge.handle(&bytes[..len], now) {
+        let ingress = Ingress {
+            peer: peer.into(),
+            received_index: info.ipi_ifindex,
+            index: self.index,
+            destination: Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes()),
+            local: Ipv4Addr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()),
+            gateway: self.gateway,
+        };
+        let reply = match self.bridge.handle_scoped(&bytes[..len], now, ingress) {
             Ok(Some(reply)) => reply,
             Ok(None) | Err(SessionError::Packet) => return Ok(Outcome::Dropped),
             Err(error) => return Err(io::Error::other(error)),
