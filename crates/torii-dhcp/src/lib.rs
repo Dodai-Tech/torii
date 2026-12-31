@@ -4,3 +4,5 @@ pub mod dhcp;
 pub mod dhcp_runtime;
 pub mod dhcp_session;
 pub mod dhcp_wire;
+#[cfg(target_os = "linux")]
+pub mod linux_transport;

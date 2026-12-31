@@ -27,7 +27,7 @@ const NIGHTLIES = [[file github gitea];
     ["fuzz.yml" "0 4 * * *" "0 4 * * *"]]
 
 def "test workflows: both hosts have the same workflows" [] {
-    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml"])
+    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml" "dhcp-lab.yml"])
     assert equal $gh (workflows ".gitea" | where $it != "actions-update.yml")
 }
 
@@ -38,6 +38,21 @@ def "test workflows: Incus lab is manual and GitHub hosted only" [] {
     let run_steps = ($wf.jobs.incus-lab.steps | where {|s| $s.run? != null } | get run)
     assert equal $run_steps ["nu scripts/ci/incus_lab.nu"]
     assert equal $wf.permissions.contents "read"
+}
+
+def "test workflows: DHCP lab is manual and hosted only" [] {
+    let wf = open (root | path join .github workflows dhcp-lab.yml)
+    assert equal ($wf.on | columns) ["workflow_dispatch"]
+    assert equal $wf.jobs.dhcp-lab.runs-on "ubuntu-24.04"
+    assert equal $wf.permissions.contents "read"
+    assert equal ($wf.jobs.dhcp-lab.steps | where {|s| $s.run? != null } | get run) ["nu scripts/ci/dhcp_namespace_lab.nu"]
+}
+
+def "test workflows: DHCP lab rejects non-hosted invocation" [] {
+    let script = (root | path join scripts ci dhcp_namespace_lab.nu)
+    let result = (with-env {GITHUB_ACTIONS: false} { do { ^nu $script } | complete })
+    assert ($result.exit_code != 0)
+    assert ($result.stderr | str contains 'requires a manually dispatched disposable GitHub Linux VM')
 }
 
 def "test workflows: site mesh is manual, hosted, and pins Noren" [] {

@@ -127,6 +127,13 @@ impl Sessions {
         Ok(sessions)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_gateway(&self, gateway: Ipv4Addr, prefix: u8) -> bool {
+        self.network.is_some()
+            && self.settings.server == gateway
+            && self.pool.matches_network(gateway, prefix)
+    }
+
     /// Process one direct-client packet and return an OFFER/ACK or no response.
     ///
     /// The caller supplies monotonically nondecreasing seconds. Offers and

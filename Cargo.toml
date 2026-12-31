@@ -25,6 +25,7 @@ serde_json = "1"
 prost = "0.13"
 prost-build = "0.13"
 protoc-bin-vendored = "3"
+nix = { version = "0.32", default-features = false, features = ["net", "socket", "uio"] }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

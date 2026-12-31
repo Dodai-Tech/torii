@@ -1,8 +1,8 @@
 //! Bounded experimental DHCP datagram bridge and loopback-only UDP harness.
 //!
-//! This is not a LAN DHCP listener. The harness binds only IPv4 loopback on a
-//! nonprivileged port and sends only to the loopback sender. A real interface-
-//! bound transport, broadcast transmission, and lease persistence are absent.
+//! This module is not a LAN DHCP listener. The harness binds only IPv4 loopback
+//! on a nonprivileged port and sends only to the loopback sender. An experimental
+//! Linux adapter lives separately in `linux_transport`; lease persistence is absent.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -64,6 +64,22 @@ impl DatagramBridge {
                 destination: SocketAddrV4::new(Ipv4Addr::BROADCAST, CLIENT_PORT),
             }))
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn allowed_ingress(
+    peer: SocketAddrV4,
+    received_index: i32,
+    index: u32,
+    destination: Ipv4Addr,
+    local: Ipv4Addr,
+    gateway: Ipv4Addr,
+) -> bool {
+    peer == SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, CLIENT_PORT)
+        && u32::try_from(received_index) == Ok(index)
+        && index != 0
+        && destination == Ipv4Addr::BROADCAST
+        && local == gateway
 }
 
 /// Result of processing one datagram on the loopback test harness.
@@ -144,5 +160,65 @@ impl LoopbackHarness {
             ));
         }
         Ok(LoopbackOutcome::Replied)
+    }
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    #[test]
+    fn ingress_requires_direct_port_interface_destination_and_local_address() {
+        let gateway = Ipv4Addr::new(192, 168, 10, 1);
+        let good = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68);
+        assert!(allowed_ingress(
+            good,
+            3,
+            3,
+            Ipv4Addr::BROADCAST,
+            gateway,
+            gateway
+        ));
+        assert!(!allowed_ingress(
+            good,
+            4,
+            3,
+            Ipv4Addr::BROADCAST,
+            gateway,
+            gateway
+        ));
+        assert!(!allowed_ingress(good, 3, 3, gateway, gateway, gateway));
+        assert!(!allowed_ingress(
+            good,
+            3,
+            3,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::LOCALHOST,
+            gateway
+        ));
+        assert!(!allowed_ingress(
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 67),
+            3,
+            3,
+            Ipv4Addr::BROADCAST,
+            gateway,
+            gateway
+        ));
+        assert!(!allowed_ingress(
+            SocketAddrV4::new(gateway, 68),
+            3,
+            3,
+            Ipv4Addr::BROADCAST,
+            gateway,
+            gateway
+        ));
+        assert!(!allowed_ingress(
+            good,
+            0,
+            0,
+            Ipv4Addr::BROADCAST,
+            gateway,
+            gateway
+        ));
     }
 }
