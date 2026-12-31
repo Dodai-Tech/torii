@@ -77,6 +77,47 @@ fn acquire_test_guard(held: &Rc<Cell<bool>>) -> io::Result<TestGuard> {
 }
 
 #[test]
+fn guarded_initialization_holds_guard_and_releases_it_on_error() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    let held = Rc::new(Cell::new(false));
+    let initialized = Coordinator::initialize_guarded(
+        tmp.journal(),
+        1,
+        CONFIG.into(),
+        Fake::default(),
+        clock(&[]),
+        || acquire_test_guard(&held),
+    )?;
+    assert!(held.get());
+    assert!(
+        Coordinator::initialize_guarded(
+            tmp.journal(),
+            1,
+            CONFIG.into(),
+            Fake::default(),
+            clock(&[]),
+            || acquire_test_guard(&held),
+        )
+        .is_err()
+    );
+    drop(initialized);
+    assert!(!held.get());
+    assert!(
+        Coordinator::initialize_guarded(
+            tmp.journal(),
+            1,
+            "invalid".into(),
+            Fake::default(),
+            clock(&[]),
+            || acquire_test_guard(&held),
+        )
+        .is_err()
+    );
+    assert!(!held.get());
+    Ok(())
+}
+
+#[test]
 fn guarded_startup_keeps_exclusive_guard_until_drop() -> io::Result<()> {
     let tmp = Temp::new()?;
     let journal = torii_gateway::recovery::Journal::prepare(1, 2, CONFIG.into())?;

@@ -155,6 +155,29 @@ impl<E: Executor, C: Clock> Coordinator<E, C> {
         })
     }
 
+    /// Acquire a guard before initialization and retain it through teardown.
+    ///
+    /// All participating initializers and recoverers must use the same guard
+    /// domain; the caller must also verify the baseline and quiesce operations.
+    ///
+    /// # Errors
+    /// Returns an error if acquiring the guard or initializing fails.
+    pub fn initialize_guarded<G>(
+        path: impl Into<PathBuf>,
+        revision: Revision,
+        known_good: String,
+        executor: E,
+        clock: C,
+        acquire: impl FnOnce() -> io::Result<G>,
+    ) -> io::Result<GuardedCoordinator<E, C, G>> {
+        let guard = acquire()?;
+        let coordinator = Self::initialize(path, revision, known_good, executor, clock)?;
+        Ok(GuardedCoordinator {
+            coordinator,
+            _guard: guard,
+        })
+    }
+
     /// Reopen a journal, restore and verify its recorded baseline before returning.
     ///
     /// Previous-process operations must be quiesced and callbacks discarded first.
@@ -201,9 +224,9 @@ impl<E: Executor, C: Clock> Coordinator<E, C> {
     /// Acquire a guard, then reopen and restore a journal, retaining that guard.
     ///
     /// The caller must implement an acquisition that excludes all other writers
-    /// and ensures previous operations are quiescent. No such lock or watchdog
-    /// is provided here. [`Self::recover`] remains available to callers that
-    /// hold equivalent external coordination themselves.
+    /// and ensures previous operations are quiescent. This API does not enforce
+    /// which guard is supplied, and no watchdog is provided. [`Self::recover`]
+    /// remains available to callers holding equivalent external coordination.
     ///
     /// # Errors
     /// Returns an error if acquiring the guard or restoring the journal fails.

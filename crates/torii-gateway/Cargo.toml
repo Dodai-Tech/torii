@@ -15,5 +15,8 @@ torii-config.workspace = true
 serde.workspace = true
 toml.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 [lints]
 workspace = true
