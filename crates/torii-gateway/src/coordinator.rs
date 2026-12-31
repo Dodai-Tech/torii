@@ -67,9 +67,43 @@ impl<E, C, G> std::ops::Deref for GuardedCoordinator<E, C, G> {
     }
 }
 
-impl<E, C, G> std::ops::DerefMut for GuardedCoordinator<E, C, G> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.coordinator
+impl<E: Executor, C: Clock, G> GuardedCoordinator<E, C, G> {
+    /// Begin a candidate apply while retaining the recovery guard.
+    ///
+    /// # Errors
+    /// See [`Coordinator::begin`].
+    pub fn begin(
+        &mut self,
+        base: Revision,
+        revision: Revision,
+        candidate: &str,
+        deadline: u64,
+    ) -> io::Result<()> {
+        self.coordinator.begin(base, revision, candidate, deadline)
+    }
+
+    /// Confirm the current candidate while retaining the recovery guard.
+    ///
+    /// # Errors
+    /// See [`Coordinator::confirm`].
+    pub fn confirm(&mut self, revision: Revision) -> io::Result<()> {
+        self.coordinator.confirm(revision)
+    }
+
+    /// Poll the coordinator deadline while retaining the recovery guard.
+    ///
+    /// # Errors
+    /// See [`Coordinator::tick`].
+    pub fn tick(&mut self) -> io::Result<()> {
+        self.coordinator.tick()
+    }
+
+    /// Retry a failed restore while retaining the recovery guard.
+    ///
+    /// # Errors
+    /// See [`Coordinator::retry_restore`].
+    pub fn retry_restore(&mut self) -> io::Result<()> {
+        self.coordinator.retry_restore()
     }
 }
 
