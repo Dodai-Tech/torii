@@ -41,6 +41,38 @@ pub struct Coordinator<E, C> {
     sealed: bool,
 }
 
+/// Recovered coordinator retaining a caller-provided exclusivity guard.
+///
+/// A guard is only as strong as its acquisition function. In particular, a
+/// process-local guard cannot exclude another process or quiesce in-flight I/O.
+/// The coordinator is dropped before the guard when this wrapper is dropped.
+pub struct GuardedCoordinator<E, C, G> {
+    coordinator: Coordinator<E, C>,
+    _guard: G,
+}
+
+impl<E, C, G> std::fmt::Debug for GuardedCoordinator<E, C, G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardedCoordinator")
+            .field("coordinator", &self.coordinator)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E, C, G> std::ops::Deref for GuardedCoordinator<E, C, G> {
+    type Target = Coordinator<E, C>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.coordinator
+    }
+}
+
+impl<E, C, G> std::ops::DerefMut for GuardedCoordinator<E, C, G> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.coordinator
+    }
+}
+
 impl<E, C> std::fmt::Debug for Coordinator<E, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Coordinator")
@@ -129,6 +161,30 @@ impl<E: Executor, C: Clock> Coordinator<E, C> {
             clock,
             last_tick: None,
             sealed: false,
+        })
+    }
+
+    /// Acquire a guard, then reopen and restore a journal, retaining that guard.
+    ///
+    /// The caller must implement an acquisition that excludes all other writers
+    /// and ensures previous operations are quiescent. No such lock or watchdog
+    /// is provided here. [`Self::recover`] remains available to callers that
+    /// hold equivalent external coordination themselves.
+    ///
+    /// # Errors
+    /// Returns an error if acquiring the guard or restoring the journal fails.
+    /// The guard is dropped if recovery fails and no coordinator is returned.
+    pub fn recover_guarded<G>(
+        path: impl Into<PathBuf>,
+        executor: E,
+        clock: C,
+        acquire: impl FnOnce() -> io::Result<G>,
+    ) -> io::Result<GuardedCoordinator<E, C, G>> {
+        let guard = acquire()?;
+        let coordinator = Self::recover(path, executor, clock)?;
+        Ok(GuardedCoordinator {
+            coordinator,
+            _guard: guard,
         })
     }
 
