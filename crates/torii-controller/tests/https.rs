@@ -520,6 +520,8 @@ fn file_snapshot_refresh_is_per_request_and_never_serves_stale_content() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Linux sysfs and TORII_STATUS_PUBLISH_BIN"]
+// Keep setup, refresh assertions, and child teardown in one end-to-end sequence.
+#[allow(clippy::too_many_lines)]
 fn linux_publisher_to_foreground_refresh_end_to_end() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
