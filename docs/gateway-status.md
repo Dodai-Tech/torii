@@ -44,6 +44,8 @@ Nothing is scheduled automatically. An operator must run the one-shot command re
 
 ## Verification
 
+The manually dispatched [controller Linux workflow](../.github/workflows/controller-linux.yml) includes an end-to-end loopback test that runs the actual `torii status-publish` against Linux sysfs and serves that file through the actual refresh-mode `torii-status` binary using generated test certificates. It checks the published ID and loopback interface, a successful mTLS Protobuf response, stale and malformed snapshots returning 503, recovery after republishing, and shutdown. It has **not yet run in the hosted workflow**; cross-compilation alone does not establish Linux runtime behavior. The test does not cover deployed certificates, remote transport, or controller/gateway enrollment.
+
 The local quality gate, Rust 1.90 workspace check, nightly Clippy, cargo-deny,
 and compile checks for ARM64 and x86-64 Linux musl passed. The wire test uses
 vendored protoc to encode data for prost to decode, then decodes prost output

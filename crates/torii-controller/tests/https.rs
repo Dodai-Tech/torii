@@ -515,3 +515,165 @@ fn file_snapshot_refresh_is_per_request_and_never_serves_stale_content() {
     server.join().expect("thread").expect("shutdown");
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
+
+/// Real publisher + foreground server test, run explicitly by the Linux workflow.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux sysfs and TORII_STATUS_PUBLISH_BIN"]
+fn linux_publisher_to_foreground_refresh_end_to_end() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Cleanup {
+        dir: std::path::PathBuf,
+        child: Option<Child>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("torii-status-e2e-{}-{id}", std::process::id()));
+    std::fs::create_dir(&dir).expect("private directory");
+    let mut cleanup = Cleanup {
+        dir: dir.clone(),
+        child: None,
+    };
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let ca = authority();
+    let (cert, key) = leaf(&ca, ExtendedKeyUsagePurpose::ServerAuth);
+    let (client_cert, client_key) = leaf(&ca, ExtendedKeyUsagePurpose::ClientAuth);
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).expect("root");
+    let client = Arc::new(
+        ClientConfig::builder_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![client_cert], client_key)
+        .expect("client auth"),
+    );
+    std::fs::write(dir.join("cert.der"), cert.as_ref()).expect("cert");
+    std::fs::write(dir.join("key.der"), key.secret_der()).expect("key");
+    std::fs::write(dir.join("ca.der"), ca.cert.der().as_ref()).expect("ca");
+    let snapshot = dir.join("snapshot.pb");
+    let publisher = std::env::var_os("TORII_STATUS_PUBLISH_BIN").expect("publisher binary path");
+    let config_file =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/gateway.toml");
+    let publish = || {
+        let result = Command::new(&publisher)
+            .arg("status-publish")
+            .arg(&config_file)
+            .arg("sysfs-e2e")
+            .arg(&snapshot)
+            .output()
+            .expect("publisher");
+        assert!(
+            result.status.success(),
+            "publisher: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    publish();
+    let published = std::fs::read(&snapshot).expect("snapshot");
+    let decoded = GatewayStatus::decode(published.as_slice()).expect("protobuf");
+    assert_eq!(decoded.gateway_id, "sysfs-e2e");
+    assert_eq!(
+        decoded.inventory_availability, 1,
+        "real Linux sysfs inventory"
+    );
+    assert!(
+        decoded.interfaces.iter().any(|i| i.name == b"lo"),
+        "real loopback interface"
+    );
+    let path = |name| dir.join(name).display().to_string();
+    let config = format!(
+        "listen = '127.0.0.1:0'\nmax_workers = 2\nserver_cert_der = '{}'\nserver_key_pkcs8_der = '{}'\nclient_ca_der = ['{}']\nsnapshot_protobuf = '{}'\nsnapshot_max_age_secs = 60\n",
+        path("cert.der"),
+        path("key.der"),
+        path("ca.der"),
+        path("snapshot.pb")
+    );
+    let config_path = dir.join("status.toml");
+    std::fs::write(&config_path, config).expect("config");
+    let child = Command::new(env!("CARGO_BIN_EXE_torii-status"))
+        .arg(config_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("status service");
+    cleanup.child = Some(child);
+    let child = cleanup.child.as_mut().expect("child");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("listen line");
+    let address: std::net::SocketAddr = line
+        .split_whitespace()
+        .nth(2)
+        .expect("listen address")
+        .parse()
+        .expect("address");
+    assert!(address.ip().is_loopback());
+    let fetch = || {
+        let socket = TcpStream::connect(address).expect("connect");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .expect("timeout");
+        let connection = ClientConnection::new(
+            Arc::clone(&client),
+            ServerName::try_from("localhost").expect("name"),
+        )
+        .expect("TLS");
+        let mut tls = StreamOwned::new(connection, socket);
+        tls.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("request");
+        let mut response = Vec::new();
+        tls.read_to_end(&mut response).expect("response");
+        response
+    };
+    let response = fetch();
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("headers")
+        + 4;
+    assert_eq!(&response[end..], published.as_slice());
+    let replace = |bytes: &[u8]| {
+        let tmp = dir.join("replace.pb");
+        std::fs::write(&tmp, bytes).expect("replacement");
+        std::fs::rename(tmp, &snapshot).expect("atomic replacement");
+    };
+    let mut stale = decoded;
+    stale.observed_at_unix_ms = Some(1);
+    replace(&stale.encode_to_vec());
+    let response = fetch();
+    assert!(response.starts_with(b"HTTP/1.1 503"));
+    assert!(!response.windows(9).any(|w| w == b"sysfs-e2e"));
+    replace(&[0xff]);
+    assert!(fetch().starts_with(b"HTTP/1.1 503"));
+    publish();
+    assert!(fetch().starts_with(b"HTTP/1.1 200"));
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"\n")
+        .expect("shutdown");
+    assert!(child.wait().expect("wait").success());
+    cleanup.child = None;
+    assert!(TcpStream::connect(address).is_err());
+}
