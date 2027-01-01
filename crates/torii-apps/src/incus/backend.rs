@@ -353,7 +353,7 @@ mod tests {
             response: Ok(Submission::Accepted),
         }));
         let backend = Backend::new(
-            LocalEndpoint::new("/run/incus/unix.socket").unwrap(),
+            LocalEndpoint::new(std::env::temp_dir().join("incus-unix.socket")).unwrap(),
             plan(),
             TrustDecision::Approved,
             Mock {
@@ -365,13 +365,14 @@ mod tests {
     }
     #[test]
     fn endpoint_and_opt_in_fail_closed() {
-        for path in ["", "relative", "/", "/run/../socket"] {
+        for path in ["", "relative", "/"] {
             assert!(LocalEndpoint::new(path).is_err());
         }
+        assert!(LocalEndpoint::new(std::env::temp_dir().join("run/../socket")).is_err());
         let (_, f) = fixture();
         assert!(matches!(
             Backend::new(
-                LocalEndpoint::new("/run/incus.sock").unwrap(),
+                LocalEndpoint::new(std::env::temp_dir().join("incus.sock")).unwrap(),
                 plan(),
                 TrustDecision::NotApproved,
                 Mock { state: f }
