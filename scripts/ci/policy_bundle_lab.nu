@@ -38,6 +38,22 @@ def link-lan [id: string, index: string, gateway: string, peer: string] {
     checked [ip -n $peer link set eth0 up] | ignore
 }
 
+# Only the fixed Torii table set; deterministic nft output is compared as bytes.
+def snapshot [ns: string, dir: string, prefix: string] {
+    for row in [[ip torii_gateway gateway] [ip torii_input input] [ip6 torii_ipv6_block ipv6]] {
+        let listing = (checked [ip netns exec $ns nft list table $row.0 $row.1])
+        $listing | save --force --raw ($dir | path join $"($prefix)-($row.2)")
+    }
+}
+
+def same-snapshots [dir: string, left: string, right: string] {
+    for name in [gateway input ipv6] {
+        let a = (open --raw ($dir | path join $"($left)-($name)"))
+        let b = (open --raw ($dir | path join $"($right)-($name)"))
+        require ($a == $b) $"table ($name) differs between ($left) and ($right)"
+    }
+}
+
 def run-lab [bundle: string, fixture: string] {
     let id = (random uuid | str substring 0..7 | str replace --all '-' '')
     let n = {gateway: $"bp($id)g", allowed: $"bp($id)a", other: $"bp($id)o", wan: $"bp($id)w", c1: $"bp($id)1", c2: $"bp($id)2", c3: $"bp($id)3"}
@@ -137,6 +153,64 @@ def run-lab [bundle: string, fixture: string] {
         ping-probe $n.allowed 2001:db8:1::1 '-6' false
         ping-probe $n.allowed 2001:db8:2::2 '-6' false
         print 'bundle_lab_ipv6_block=passed'
+
+        # This parent owns the fresh namespace throughout and is its only policy
+        # writer. The service is a packet endpoint, never a policy executor.
+        snapshot $n.gateway $dir saved
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir saved observed
+        let candidate = (checked [$bundle candidate $dir])
+        # A failed batch must not partially delete any owned or unrelated table.
+        let before_invalid = (checked [ip netns exec $n.gateway nft list ruleset])
+        let invalid = (do { ($candidate + "\nadd rule ip torii_gateway torii_nonexistent_chain counter\n") | ^ip netns exec $n.gateway nft -f - } | complete)
+        require ($invalid.exit_code != 0) 'invalid replacement unexpectedly succeeded'
+        require ((checked [ip netns exec $n.gateway nft list ruleset]) == $before_invalid) 'invalid replacement changed ruleset'
+        print 'bundle_update_invalid_atomic=passed'
+
+        # A missing observation must not even produce a replacement batch.
+        rm ($dir | path join observed-ipv6)
+        let missing = (do { ^$bundle candidate $dir } | complete)
+        require (($missing.exit_code != 0) and ($missing.stdout == '')) 'missing observation generated a batch'
+        require ((checked [ip netns exec $n.gateway nft list ruleset]) == $before_invalid) 'missing observation changed ruleset'
+        snapshot $n.gateway $dir observed
+        let applied_candidate = (do { $candidate | ^ip netns exec $n.gateway nft -f - } | complete)
+        require ($applied_candidate.exit_code == 0) $"candidate replacement failed: ($applied_candidate.stderr)"
+        require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'candidate changed unrelated table'
+        tcp-probe $n.allowed $fixture tcp-lan false
+        tcp-probe $n.other $fixture tcp-lan true
+        ping-probe $n.allowed 198.18.0.2 '-4' true
+        snapshot $n.gateway $dir observed
+        for name in [gateway ipv6] {
+            require ((open --raw ($dir | path join $"saved-($name)")) == (open --raw ($dir | path join $"observed-($name)"))) $"candidate changed unexpected ($name) table"
+        }
+        let candidate_input = (open --raw ($dir | path join observed-input))
+        require (($candidate_input | str contains '192.168.10.3') and not ($candidate_input | str contains '192.168.10.2')) 'candidate INPUT does not contain the fixed management source'
+        # saved is still the baseline: an old observation cannot authorize rollback.
+        let candidate_ruleset = (checked [ip netns exec $n.gateway nft list ruleset])
+        let stale = (do { ^$bundle baseline $dir } | complete)
+        require (($stale.exit_code != 0) and ($stale.stdout == '')) 'stale observation generated a rollback batch'
+        require ((checked [ip netns exec $n.gateway nft list ruleset]) == $candidate_ruleset) 'stale check changed ruleset'
+        require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'stale check changed unrelated table'
+        print 'bundle_update_candidate_and_rejection=passed'
+
+        # Save verified candidate; retain original baseline separately. Rollback
+        # must compare against candidate, never the apply-time baseline snapshot.
+        for name in [gateway input ipv6] {
+            cp ($dir | path join $"saved-($name)") ($dir | path join $"baseline-($name)")
+            cp ($dir | path join $"observed-($name)") ($dir | path join $"saved-($name)")
+        }
+        snapshot $n.gateway $dir observed
+        let rollback = (checked [$bundle baseline $dir])
+        let restored = (do { $rollback | ^ip netns exec $n.gateway nft -f - } | complete)
+        require ($restored.exit_code == 0) $"rollback failed: ($restored.stderr)"
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir baseline observed
+        require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'rollback changed unrelated table'
+        tcp-probe $n.allowed $fixture tcp-lan true
+        tcp-probe $n.other $fixture tcp-lan false
+        ping-probe $n.allowed 198.18.0.2 '-4' true
+        ping-probe $n.allowed 2001:db8:1::1 '-6' false
+        print 'bundle_update_rollback_exact=passed'
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok and ($log | path exists) { print -e (open --raw $log) }
