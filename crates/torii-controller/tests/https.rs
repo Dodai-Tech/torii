@@ -516,6 +516,36 @@ fn file_snapshot_refresh_is_per_request_and_never_serves_stale_content() {
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
 
+// Bound each real publisher invocation; never leave it behind on timeout.
+#[cfg(target_os = "linux")]
+fn run_publisher(
+    binary: &std::ffi::OsStr,
+    config: &std::path::Path,
+    snapshot: &std::path::Path,
+) -> std::process::ExitStatus {
+    let mut child = std::process::Command::new(binary)
+        .args([std::ffi::OsStr::new("status-publish"), config.as_os_str()])
+        .arg("sysfs-e2e")
+        .arg(snapshot)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn publisher");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().expect("wait for publisher") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("publisher timed out");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Real publisher + foreground server test, run explicitly by the Linux workflow.
 #[cfg(target_os = "linux")]
 #[test]
@@ -577,18 +607,7 @@ fn linux_publisher_to_foreground_refresh_end_to_end() {
     let config_file =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/gateway.toml");
     let publish = || {
-        let result = Command::new(&publisher)
-            .arg("status-publish")
-            .arg(&config_file)
-            .arg("sysfs-e2e")
-            .arg(&snapshot)
-            .output()
-            .expect("publisher");
-        assert!(
-            result.status.success(),
-            "publisher: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert!(run_publisher(&publisher, &config_file, &snapshot).success());
     };
     publish();
     let published = std::fs::read(&snapshot).expect("snapshot");
@@ -604,7 +623,7 @@ fn linux_publisher_to_foreground_refresh_end_to_end() {
     );
     let path = |name| dir.join(name).display().to_string();
     let config = format!(
-        "listen = '127.0.0.1:0'\nmax_workers = 2\nserver_cert_der = '{}'\nserver_key_pkcs8_der = '{}'\nclient_ca_der = ['{}']\nsnapshot_protobuf = '{}'\nsnapshot_max_age_secs = 60\n",
+        "listen = '127.0.0.1:0'\nmax_workers = 2\nserver_cert_der = '{}'\nserver_key_pkcs8_der = '{}'\nclient_ca_der = ['{}']\nsnapshot_protobuf = '{}'\nsnapshot_max_age_secs = 5\n",
         path("cert.der"),
         path("key.der"),
         path("ca.der"),
@@ -620,9 +639,16 @@ fn linux_publisher_to_foreground_refresh_end_to_end() {
         .expect("status service");
     cleanup.child = Some(child);
     let child = cleanup.child.as_mut().expect("child");
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().expect("stdout"))
-        .read_line(&mut line)
+    let stdout = child.stdout.take().expect("stdout");
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = sender.send(result);
+    });
+    let line = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("status startup timed out")
         .expect("listen line");
     let address: std::net::SocketAddr = line
         .split_whitespace()
@@ -656,6 +682,57 @@ fn linux_publisher_to_foreground_refresh_end_to_end() {
         .expect("headers")
         + 4;
     assert_eq!(&response[end..], published.as_slice());
+
+    // A real failed publisher cannot replace the last valid snapshot. The
+    // separate status process must remain alive while that file ages out.
+    publish();
+    let before_failure = std::fs::read(&snapshot).expect("fresh snapshot");
+    assert!(!run_publisher(&publisher, &dir.join("missing.toml"), &snapshot).success());
+    assert_eq!(
+        std::fs::read(&snapshot).expect("unchanged snapshot"),
+        before_failure
+    );
+    assert!(child.try_wait().expect("status liveness").is_none());
+    let response = fetch();
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("headers")
+        + 4;
+    assert_eq!(&response[end..], before_failure.as_slice());
+    println!("controller_failed_publisher_last_valid=passed");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(child.try_wait().expect("status liveness").is_none());
+        let response = fetch();
+        if response.starts_with(b"HTTP/1.1 503") {
+            assert!(!response.windows(9).any(|w| w == b"sysfs-e2e"));
+            break;
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(Instant::now() < deadline, "snapshot did not become stale");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        std::fs::read(&snapshot).expect("stale snapshot"),
+        before_failure
+    );
+    println!("controller_failed_publisher_stale_503=passed");
+    publish();
+    assert!(child.try_wait().expect("status liveness").is_none());
+    let renewed = std::fs::read(&snapshot).expect("republished snapshot");
+    let response = fetch();
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("headers")
+        + 4;
+    assert_eq!(&response[end..], renewed.as_slice());
+    println!("controller_failed_publisher_republication=passed");
+
     let replace = |bytes: &[u8]| {
         let tmp = dir.join("replace.pb");
         std::fs::write(&tmp, bytes).expect("replacement");
@@ -677,7 +754,15 @@ fn linux_publisher_to_foreground_refresh_end_to_end() {
         .expect("stdin")
         .write_all(b"\n")
         .expect("shutdown");
-    assert!(child.wait().expect("wait").success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().expect("wait for status shutdown") {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "status shutdown timed out");
+        thread::sleep(Duration::from_millis(25));
+    }
     cleanup.child = None;
     assert!(TcpStream::connect(address).is_err());
 }
