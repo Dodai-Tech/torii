@@ -4,10 +4,11 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
+mod dns_preview;
 mod preflight;
 mod wan_preflight;
 
-const HELP: &str = "torii — gateway configuration tools\n\nUsage: torii <validate|plan|firewall-preview> <config.toml>\n       torii interfaces\n       torii preflight <config.toml> </absolute/stage-dir> </absolute/state-dir>\n       torii status-publish <config.toml> <gateway-id> </absolute/snapshot.pb>\n       torii --help | --version\n\nOnly status-publish writes a local snapshot; no command changes networking.";
+const HELP: &str = "torii — gateway configuration tools\n\nUsage: torii <validate|plan|firewall-preview> <config.toml>\n       torii interfaces\n       torii dns-adoption-schema\n       torii dns-adoption-preview <intent.toml> <app-id> <host> <x86_64|aarch64> <network> --approve-dns-adoption\n       torii preflight <config.toml> </absolute/stage-dir> </absolute/state-dir>\n       torii status-publish <config.toml> <gateway-id> </absolute/snapshot.pb>\n       torii --help | --version\n\nOnly status-publish writes a local snapshot; no command changes networking.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -18,6 +19,25 @@ fn main() -> ExitCode {
     if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
         println!("torii {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if args.len() == 1 && args[0] == "dns-adoption-schema" {
+        println!("{}", torii_apps::dns_operator_intent::schema().as_value());
+        return ExitCode::SUCCESS;
+    }
+    if let [command, path, app, host, arch, network, approval] = args.as_slice()
+        && command == "dns-adoption-preview"
+        && approval == "--approve-dns-adoption"
+    {
+        return match dns_preview::preview(std::path::Path::new(path), app, host, arch, network) {
+            Ok(output) => {
+                print!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("dns-adoption-preview: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if args.len() == 1 && args[0] == "interfaces" {
         return match print_interfaces() {
