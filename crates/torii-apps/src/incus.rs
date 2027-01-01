@@ -6,6 +6,10 @@
 /// Injected, opt-in lifecycle boundary for existing instances.
 pub mod backend;
 
+/// Conservative, informational comparison of inspected properties to an app plan.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod audit;
+
 /// Bounded, read-only local Incus inspection; no lifecycle transport.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod inspection;
