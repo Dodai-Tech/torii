@@ -52,19 +52,15 @@ def run-lab [fixture: string] {
         checked [ip -n $server link set eth0 up] | ignore
         checked [ip -n $client link set eth0 up] | ignore
         checked [ip -n $server addr add 198.18.0.1/24 dev eth0] | ignore
-        # Fixture-only controls: no address is installed on the client. The
-        # limited-broadcast route allows transmission. A separate, pre-known
-        # server subnet route tests whether reverse-path validation was dropping
-        # the OFFER in run 53067401266 (rp_filter=2, no route to the server).
-        # Torii does not install either route; no sysctl is changed.
+        # Broadcast send route only: no route to the unknown DHCP server.
         checked [ip -n $client route add broadcast 255.255.255.255/32 dev eth0] | ignore
         let before = (do { ^ip -n $client -4 route get 198.18.0.1 } | complete)
-        require ($before.exit_code != 0) 'server unexpectedly reachable before fixture reverse route'
-        checked [ip -n $client route add 198.18.0.0/24 dev eth0 scope link] | ignore
-        let route = (checked [ip -n $client -4 route get 198.18.0.1])
-        require ($route | str contains 'dev eth0') 'server reverse route is not on fixture WAN'
+        require ($before.exit_code != 0) 'unexpected route to server before acquisition'
         require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'client already has an IPv4 address'
-        print 'wan_lab_reverse_route_control=passed'
+        # AF_PACKET observes packets before veth TX offload completion. Force
+        # complete wire checksums for this disposable simulated link only.
+        checked [ip netns exec $server ethtool -K eth0 tx off] | ignore
+        print 'wan_lab_no_reverse_route=passed'
         $jobs = ($jobs | append (job spawn {
             ^ip netns exec $server dnsmasq --no-daemon --user=root --group=root --conf-file=/dev/null --port=0 --no-resolv --no-hosts --bind-interfaces --interface=eth0 --dhcp-range=198.18.0.20,198.18.0.20,255.255.255.0,2m --dhcp-option=3,198.18.0.1 --dhcp-option=6,198.18.0.53 $"--dhcp-leasefile=($leases)" --log-dhcp --log-facility=- out+err> $server_log
         }))
@@ -144,7 +140,7 @@ def main [--inside, --fixture: string] {
     } else {
         ^cargo build --locked -p torii-dhcp --example wan_namespace_lab
         ^sudo -n apt-get update -qq
-        ^sudo -n apt-get install -y -qq dnsmasq-base tcpdump strace
+        ^sudo -n apt-get install -y -qq dnsmasq-base tcpdump strace ethtool
         let binary = ($root | path join target debug examples wan_namespace_lab)
         ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --fixture $binary
     }

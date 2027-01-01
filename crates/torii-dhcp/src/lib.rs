@@ -15,3 +15,6 @@ pub mod wan_dhcp;
 pub mod wan_linux;
 /// WAN DHCP ingress admission and retry policy.
 pub mod wan_transport;
+
+#[cfg(any(target_os = "linux", test))]
+mod wan_frame;

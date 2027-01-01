@@ -5,3 +5,5 @@ Experimental DHCPv4 pool allocation, packet codec with explicit validated LAN an
 See the workspace README for current status and verification.
 
 The explicitly invoked experimental `torii-lan-dhcp` foreground binary validates operator TOML before opening its Linux LAN socket; it is not installed or started automatically and is not production-ready. See `docs/dhcp.md` for shutdown, rate and verification limits.
+
+Experimental WAN acquisition can explicitly opt into an interface-bound Linux link receiver; see [the WAN DHCP notes](../../docs/wan-dhcp.md) for its CAP_NET_RAW requirement, strict checksum policy and verification limits.

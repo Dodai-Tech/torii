@@ -2,12 +2,12 @@
 use std::ffi::OsString;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 
 use nix::net::if_::if_nametoindex;
 use nix::sys::socket::{
-    AddressFamily, ControlMessage, ControlMessageOwned, MsgFlags, SockFlag, SockType, SockaddrIn,
-    bind, recvmsg, sendmsg, setsockopt, socket, sockopt,
+    AddressFamily, ControlMessage, ControlMessageOwned, MsgFlags, SockFlag, SockProtocol, SockType,
+    SockaddrIn, bind, recvmsg, sendmsg, setsockopt, socket, sockopt,
 };
 
 use crate::wan_dhcp::Event;
@@ -21,7 +21,17 @@ pub struct WanSocket {
     index: u32,
     adapter: Adapter,
     last: u64,
+    link_mode: bool,
+    link: Option<LinkReceiver>,
 }
+
+struct LinkReceiver(Box<dyn pnet_datalink::DataLinkReceiver>);
+impl std::fmt::Debug for LinkReceiver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkReceiver")
+    }
+}
+
 impl WanSocket {
     /// Open a nonblocking, interface-bound DHCP socket. Caller manages routing,
     /// address assignment, clocks, XIDs and event dispatch. Requires privileges.
@@ -54,7 +64,51 @@ impl WanSocket {
             index,
             adapter,
             last: 0,
+            link_mode: false,
+            link: None,
         })
+    }
+
+    /// Open with an interface-bound packet receiver for initial broadcast replies.
+    /// This additionally requires Linux CAP_NET_RAW. It never uses promiscuous mode.
+    /// The packet receiver closes after the first lease; renewal remains on UDP.
+    ///
+    /// # Errors
+    /// Invalid interface, privileges, or socket setup failure.
+    pub fn bind_with_linklayer(interface: &str, mac: [u8; 6]) -> io::Result<Self> {
+        let mut result = Self::bind(interface, mac)?;
+        result.link_mode = true;
+        result.open_link()?;
+        Ok(result)
+    }
+
+    fn open_link(&mut self) -> io::Result<()> {
+        use pnet_datalink::{Channel, Config};
+        let interface = pnet_datalink::interfaces()
+            .into_iter()
+            .find(|i| i.name == self.interface && i.index == self.index)
+            .ok_or_else(|| io::Error::other("WAN interface changed"))?;
+        let fd = socket(
+            AddressFamily::Packet,
+            SockType::Raw,
+            SockFlag::SOCK_CLOEXEC,
+            SockProtocol::EthAll,
+        )
+        .map_err(io::Error::other)?;
+        let config = Config {
+            read_buffer_size: 1515,
+            promiscuous: false,
+            read_timeout: Some(std::time::Duration::from_millis(1)),
+            socket_fd: Some(fd.into_raw_fd()),
+            ..Config::default()
+        };
+        let Channel::Ethernet(sender, receiver) = pnet_datalink::channel(&interface, config)?
+        else {
+            return Err(io::Error::other("unexpected datalink channel"));
+        };
+        drop(sender);
+        self.link = Some(LinkReceiver(receiver));
+        Ok(())
     }
 
     fn check_interface(&self) -> io::Result<()> {
@@ -83,7 +137,19 @@ impl WanSocket {
     pub fn start(&mut self, now: u64, xid: [u8; 4]) -> io::Result<()> {
         self.check_interface()?;
         self.check_time(now)?;
-        let event = self.adapter.start(now, xid).map_err(io::Error::other)?;
+        let opened = self.link_mode && self.link.is_none();
+        if opened {
+            self.open_link()?;
+        }
+        let event = match self.adapter.start(now, xid) {
+            Ok(event) => event,
+            Err(error) => {
+                if opened {
+                    self.link = None;
+                }
+                return Err(io::Error::other(error));
+            }
+        };
         self.dispatch(event).map(|_| ())
     }
 
@@ -107,6 +173,35 @@ impl WanSocket {
     pub fn receive_once(&mut self, now: u64) -> io::Result<Option<Event>> {
         self.check_interface()?;
         self.check_time(now)?;
+        if let Some(link) = self.link.as_mut() {
+            let frame = match link.0.next() {
+                Ok(frame) => frame,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            let Some((peer, payload)) = crate::wan_frame::decode(frame) else {
+                return Ok(None);
+            };
+            let meta = Ingress {
+                peer: SocketAddrV4::new(peer, 67),
+                interface_index: self.index,
+                destination: Ipv4Addr::BROADCAST,
+                local: Ipv4Addr::UNSPECIFIED,
+                truncated: false,
+            };
+            let event = self.adapter.receive(now, payload, meta).ok().flatten();
+            if matches!(event, Some(Event::Lease(_))) {
+                self.link = None;
+            }
+            return event.map_or(Ok(None), |event| self.dispatch(event));
+        }
         let mut bytes = [0; 1501];
         let mut iov = [IoSliceMut::new(&mut bytes)];
         let mut ancillary = nix::cmsg_space!(nix::libc::in_pktinfo);

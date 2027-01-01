@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let assigned = Path::new(&args[1]);
-    let mut socket = WanSocket::bind("eth0", [0x02, 0x54, 0x00, 0x12, 0x34, 0x56])?;
+    let mut socket = WanSocket::bind_with_linklayer("eth0", [0x02, 0x54, 0x00, 0x12, 0x34, 0x56])?;
     socket.start(0, [0x12, 0x34, 0x56, 0x78])?;
     let start = Instant::now();
     let deadline = start + Duration::from_secs(25);
