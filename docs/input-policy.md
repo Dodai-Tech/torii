@@ -1,0 +1,14 @@
+# Experimental IPv4 router INPUT preview
+
+`torii_linux::input_policy::render` is an opt-in, offline Rust API for a **separate** `table ip torii_input`. It does not install rules, start services, edit the configuration schema, or change the existing forwarding/NAT or Site Mesh preview. It is not exposed as a CLI command or integrated with the gateway coordinator. **Do not apply it to a production host.** It has not been exercised with nftables or Linux namespaces; string-level unit tests do not establish kernel parsing or packet behavior.
+
+The IPv4 INPUT chain defaults to drop. Invalid conntrack packets are dropped, loopback is allowed, and established/related replies to locally initiated tracked flows are accepted. Management allowances are explicit canonical IPv4 source CIDRs contained in the configured LAN, each paired with a nonzero TCP port. Each rule also requires the configured LAN interface and the configured LAN gateway destination address. An empty list exposes no management service. Prefixes and ports are validated before any text is returned, and duplicate or more than 256 allowances are rejected. Traffic source addresses can be spoofed; these rules are not authentication or a substitute for mTLS and protected management credentials.
+
+Two independently chosen allowances are disabled by default:
+
+- LAN DHCP server: UDP source 68 to destination 67, from the configured LAN interface to the limited broadcast address or configured gateway IPv4 address. This covers the direct limited-broadcast and unicast forms supported by the experimental Torii DHCP listener, not relays or directed broadcasts.
+- WAN DHCP client: UDP source 67 to destination 68 on the configured WAN interface. This is a deliberately broad protocol allowance for dynamic DHCP configuration; it cannot authenticate a DHCP server. Torii does **not** yet implement a WAN DHCP client.
+
+Only an `ip` table is generated. IPv6, neighbor discovery, VLANs, INPUT for additional interfaces, forwarding/NAT, routes, router-local DNS or ICMP services, DHCPv6, and router-local OUTPUT are not configured. Locally initiated traffic might stop working when its replies are not tracked or an additional firewall chain drops them. Management may become inaccessible. This preview assumes a fresh isolated ruleset: other base chains and rule priorities can change behavior, and conntrack flows existing before installation are not flushed. It has no atomic apply, health check, rollback, persistence, watchdog, or coexistence strategy. DHCP and connection tracking are not a complete router security policy.
+
+The separate renderer intentionally does not signal that the default forwarding preview protects INPUT. The `torii firewall-preview` command remains unchanged. Do not equate a rendered policy, a successful dry run, or source allowlisting with a secure production gateway.
