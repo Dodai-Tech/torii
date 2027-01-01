@@ -158,6 +158,7 @@ def main [--inside, --server: string] {
         require ($server != null) 'requires prebuilt fixture binary'
         run-lab $server
     } else {
+        ^cargo test --locked -p torii-dhcp --lib same_boot_store::tests
         ^cargo build --locked -p torii-dhcp --example dhcp_namespace_lab --bin torii-lan-dhcp
         ^sudo -n apt-get update -qq
         ^sudo -n apt-get install -y -qq busybox tcpdump
