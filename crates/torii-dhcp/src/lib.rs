@@ -8,3 +8,8 @@ pub mod dhcp_wire;
 pub mod linux_transport;
 
 pub mod wan_dhcp;
+#[cfg(target_os = "linux")]
+/// Opt-in Linux UDP transport for WAN DHCP.
+pub mod wan_linux;
+/// WAN DHCP ingress admission and retry policy.
+pub mod wan_transport;
