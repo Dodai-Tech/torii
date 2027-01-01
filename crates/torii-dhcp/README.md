@@ -16,4 +16,4 @@ An optional Unix-only `fenced_sessions` library experiment writes and synchroniz
 
 The offline `wan_reconcile` seam validates typed scoped address, route and DNS intent and drives an injected executor; it does not apply or persist network configuration. See the WAN DHCP notes for producer liveness, ownership and failure limits.
 
-The Linux-only `same_boot_store` is an opt-in library experiment for bounded synchronized snapshots and conservative same-boot recovery; it is not wired to the LAN service. See `docs/dhcp.md` for lock, clock, crash and filesystem assumptions.
+The Linux-only `same_boot_store` provides opt-in bounded synchronized snapshots and conservative same-boot recovery for explicit foreground modes. Reopen failures provide typed diagnostics, not authority to repair or reset state. See `docs/dhcp.md` for lock, clock, crash and filesystem assumptions.

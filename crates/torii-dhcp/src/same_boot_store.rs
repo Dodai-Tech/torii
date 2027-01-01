@@ -8,10 +8,47 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::dhcp_session::Sessions;
+use crate::dhcp_session::{CheckpointRestoreError, Sessions};
 
 const MAX_SNAPSHOT: u64 = 16 * 1024 * 1024;
 const MAGIC: &[u8] = b"TORII-LAN-SNAPSHOT\x01";
+
+/// A conservative reason why same-boot reopening was refused.
+///
+/// These diagnostics are observations, not proof of provenance or permission to
+/// repair, replace, reset, or use a store. Other I/O errors remain unchanged.
+/// The reason can be obtained by downcasting [`io::Error::get_ref`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReopenError {
+    /// A cooperating process currently holds the writer lock.
+    WriterBusy,
+    /// An interrupted write or temporary snapshot requires quarantine.
+    AmbiguousCheckpoint,
+    /// A bounded checkpoint was malformed or failed its integrity check.
+    MalformedCheckpoint,
+    /// The saved boot identifier does not match the current boot.
+    DifferentBoot,
+    /// The supplied session configuration does not match the checkpoint.
+    ConfigurationMismatch,
+    /// Current boot time is earlier than the checkpoint's captured time.
+    ClockRegression,
+}
+
+impl std::fmt::Display for ReopenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::WriterBusy => "same-boot checkpoint writer lock is busy",
+            Self::AmbiguousCheckpoint => "same-boot checkpoint contains pending or temporary state",
+            Self::MalformedCheckpoint => "same-boot checkpoint is malformed or corrupt",
+            Self::DifferentBoot => "same-boot checkpoint belongs to a different boot",
+            Self::ConfigurationMismatch => "same-boot checkpoint configuration mismatch",
+            Self::ClockRegression => "same-boot checkpoint clock regression",
+        })
+    }
+}
+
+impl std::error::Error for ReopenError {}
 
 /// A single writer retaining a stable advisory lock until the store drops.
 ///
@@ -183,13 +220,19 @@ impl SameBootStore {
                 "absolute path and pristine sessions required",
             ));
         }
-        let lock = lock(directory, false)?;
+        let lock = lock(directory, false).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(io::ErrorKind::WouldBlock, ReopenError::WriterBusy)
+            } else {
+                error
+            }
+        })?;
         for name in ["pending", "snapshot.tmp"] {
             match fs::symlink_metadata(directory.join(name)) {
                 Ok(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "ambiguous prior checkpoint",
+                        ReopenError::AmbiguousCheckpoint,
                     ));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -197,10 +240,26 @@ impl SameBootStore {
             }
         }
         let boot_id = boot_id()?;
-        let bytes = read_snapshot(directory)?;
+        let bytes = read_snapshot(directory).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData {
+                io::Error::new(io::ErrorKind::InvalidData, ReopenError::MalformedCheckpoint)
+            } else {
+                error
+            }
+        })?;
         let sessions = sessions
             .restore_checkpoint(&bytes, &boot_id, now()?)
-            .map_err(io::Error::other)?;
+            .map_err(|error| {
+                let reason = match error {
+                    CheckpointRestoreError::Malformed => ReopenError::MalformedCheckpoint,
+                    CheckpointRestoreError::DifferentBoot => ReopenError::DifferentBoot,
+                    CheckpointRestoreError::ConfigurationMismatch => {
+                        ReopenError::ConfigurationMismatch
+                    }
+                    CheckpointRestoreError::ClockRegression => ReopenError::ClockRegression,
+                };
+                io::Error::new(io::ErrorKind::InvalidData, reason)
+            })?;
         Ok(Self {
             sessions,
             directory: directory.to_owned(),
@@ -360,6 +419,42 @@ mod tests {
         fs::remove_dir_all(dir)?;
         Ok(())
     }
+    #[test]
+    fn reopen_diagnostics_refuse_without_resetting_state() -> io::Result<()> {
+        fn reason(error: &io::Error) -> Option<ReopenError> {
+            error.get_ref()?.downcast_ref::<ReopenError>().copied()
+        }
+        let dir = root();
+        let active = SameBootStore::bootstrap(sessions(true), &dir)?;
+        let snapshot = fs::read(dir.join("snapshot"))?;
+        let error = SameBootStore::reopen(sessions(true), &dir).expect_err("busy");
+        assert_eq!(reason(&error), Some(ReopenError::WriterBusy));
+        drop(active);
+        fs::write(dir.join("pending"), b"pending")?;
+        let error = SameBootStore::reopen(sessions(true), &dir).expect_err("pending");
+        assert_eq!(reason(&error), Some(ReopenError::AmbiguousCheckpoint));
+        assert_eq!(fs::read(dir.join("snapshot"))?, snapshot);
+        fs::remove_file(dir.join("pending"))?;
+        let error = SameBootStore::reopen(sessions(false), &dir).expect_err("config");
+        assert_eq!(reason(&error), Some(ReopenError::ConfigurationMismatch));
+        let mut body: serde_json::Value = serde_json::from_slice(&snapshot[MAGIC.len() + 4..])?;
+        body["boot_id"] = serde_json::Value::String("00000000-0000-0000-0000-000000000000".into());
+        let body = serde_json::to_vec(&body)?;
+        let mut other_boot = MAGIC.to_vec();
+        other_boot.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+        other_boot.extend_from_slice(&body);
+        fs::write(dir.join("snapshot"), &other_boot)?;
+        let error = SameBootStore::reopen(sessions(true), &dir).expect_err("boot");
+        assert_eq!(reason(&error), Some(ReopenError::DifferentBoot));
+        assert_eq!(fs::read(dir.join("snapshot"))?, other_boot);
+        fs::write(dir.join("snapshot"), b"broken")?;
+        let error = SameBootStore::reopen(sessions(true), &dir).expect_err("malformed");
+        assert_eq!(reason(&error), Some(ReopenError::MalformedCheckpoint));
+        assert_eq!(fs::read(dir.join("snapshot"))?, b"broken");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn restored_unreserved_lease_survives_another_client_then_renews() -> io::Result<()> {
         let dir = root();

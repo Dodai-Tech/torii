@@ -181,6 +181,15 @@ struct Checkpoint {
     entries: Vec<Entry>,
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckpointRestoreError {
+    Malformed,
+    DifferentBoot,
+    ConfigurationMismatch,
+    ClockRegression,
+}
+
 impl Sessions {
     #[cfg(any(target_os = "linux", test))]
     fn checkpoint_config(&self) -> Result<Vec<u8>, SessionError> {
@@ -222,20 +231,30 @@ impl Sessions {
         bytes: &[u8],
         boot_id: &str,
         now: u64,
-    ) -> Result<Self, SessionError> {
+    ) -> Result<Self, CheckpointRestoreError> {
         if !self.is_pristine() {
-            return Err(SessionError::InvalidCheckpoint);
+            return Err(CheckpointRestoreError::Malformed);
         }
         let saved: Checkpoint =
-            serde_json::from_slice(bytes).map_err(|_| SessionError::InvalidCheckpoint)?;
-        if saved.version != 1
-            || saved.boot_id != boot_id
-            || saved.config != self.checkpoint_config()?
-            || saved.captured > now
-            || saved.entries.len() > self.settings.capacity
-            || saved.entries.len() > MAX_SESSIONS
+            serde_json::from_slice(bytes).map_err(|_| CheckpointRestoreError::Malformed)?;
+        if saved.version != 1 {
+            return Err(CheckpointRestoreError::Malformed);
+        }
+        if saved.boot_id != boot_id {
+            return Err(CheckpointRestoreError::DifferentBoot);
+        }
+        if saved.config
+            != self
+                .checkpoint_config()
+                .map_err(|_| CheckpointRestoreError::Malformed)?
         {
-            return Err(SessionError::InvalidCheckpoint);
+            return Err(CheckpointRestoreError::ConfigurationMismatch);
+        }
+        if saved.captured > now {
+            return Err(CheckpointRestoreError::ClockRegression);
+        }
+        if saved.entries.len() > self.settings.capacity || saved.entries.len() > MAX_SESSIONS {
+            return Err(CheckpointRestoreError::Malformed);
         }
         let mut identities = BTreeSet::new();
         let mut addresses = BTreeSet::new();
@@ -261,7 +280,7 @@ impl Sessions {
                         || (r.address == entry.address && r.identity != entry.identity)
                 })
             {
-                return Err(SessionError::InvalidCheckpoint);
+                return Err(CheckpointRestoreError::Malformed);
             }
         }
         self.entries = saved
@@ -637,11 +656,30 @@ mod handoff_tests {
             .entries
             .push(entry(vec![0, 2, 0, 0, 0, 0, 1], 2, 60, Phase::Committed));
         let data = original.checkpoint("boot-a", 10).expect("checkpoint");
-        assert!(sessions().restore_checkpoint(&data, "boot-b", 11).is_err());
-        assert!(sessions().restore_checkpoint(&data, "boot-a", 9).is_err());
+        assert_eq!(
+            sessions()
+                .restore_checkpoint(&data, "boot-b", 11)
+                .unwrap_err(),
+            CheckpointRestoreError::DifferentBoot
+        );
+        assert_eq!(
+            sessions()
+                .restore_checkpoint(&data, "boot-a", 9)
+                .unwrap_err(),
+            CheckpointRestoreError::ClockRegression
+        );
         let mut changed = sessions();
         changed.settings.lease_seconds = 61;
-        assert!(changed.restore_checkpoint(&data, "boot-a", 11).is_err());
+        assert_eq!(
+            changed.restore_checkpoint(&data, "boot-a", 11).unwrap_err(),
+            CheckpointRestoreError::ConfigurationMismatch
+        );
+        assert_eq!(
+            sessions()
+                .restore_checkpoint(b"{", "boot-a", 11)
+                .unwrap_err(),
+            CheckpointRestoreError::Malformed
+        );
         let recovered = sessions()
             .restore_checkpoint(&data, "boot-a", 11)
             .expect("recover");
