@@ -201,6 +201,101 @@ fn open(endpoint: &LocalEndpoint, expected_uid: u32) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
+// Check the absolute deadline for each read. The socket idle timeout is set
+// once before reading, so the final blocked call is bounded to 500 ms.
+fn read_exact_deadline(
+    stream: &mut UnixStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        remaining(deadline)?;
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated HTTP response",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+// Deliberately narrow HTTP/1.1 chunked profile: no extensions or trailers.
+// A separate framing budget prevents many tiny chunks from bypassing the body
+// limit and consuming unbounded time or memory.
+fn read_chunked(stream: &mut UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut framing = 0usize;
+    loop {
+        let mut size = 0usize;
+        let mut digits = 0usize;
+        loop {
+            framing = framing
+                .checked_add(1)
+                .ok_or_else(|| invalid("chunk framing exceeds limit"))?;
+            if framing > MAX_HEADER {
+                return Err(invalid("chunk framing exceeds limit"));
+            }
+            let mut byte = [0];
+            read_exact_deadline(stream, &mut byte, deadline)?;
+            if byte[0] == b'\r' {
+                break;
+            }
+            let digit = char::from(byte[0])
+                .to_digit(16)
+                .ok_or_else(|| invalid("invalid chunk size"))?;
+            digits += 1;
+            if digits > 16 {
+                return Err(invalid("invalid chunk size"));
+            }
+            size = size
+                .checked_mul(16)
+                .and_then(|n| n.checked_add(digit as usize))
+                .ok_or_else(|| invalid("chunk size overflow"))?;
+        }
+        if digits == 0 {
+            return Err(invalid("empty chunk size"));
+        }
+        framing = framing
+            .checked_add(1)
+            .ok_or_else(|| invalid("chunk framing exceeds limit"))?;
+        if framing > MAX_HEADER {
+            return Err(invalid("chunk framing exceeds limit"));
+        }
+        let mut lf = [0];
+        read_exact_deadline(stream, &mut lf, deadline)?;
+        if lf != *b"\n" {
+            return Err(invalid("invalid chunk size terminator"));
+        }
+        let new_len = body
+            .len()
+            .checked_add(size)
+            .filter(|n| *n <= MAX_BODY)
+            .ok_or_else(|| invalid("body exceeds limit"))?;
+        body.resize(new_len, 0);
+        read_exact_deadline(stream, &mut body[new_len - size..], deadline)?;
+        framing = framing
+            .checked_add(2)
+            .ok_or_else(|| invalid("chunk framing exceeds limit"))?;
+        if framing > MAX_HEADER {
+            return Err(invalid("chunk framing exceeds limit"));
+        }
+        let mut terminator = [0; 2];
+        read_exact_deadline(stream, &mut terminator, deadline)?;
+        if terminator != *b"\r\n" {
+            return Err(invalid("invalid chunk terminator or unsupported trailers"));
+        }
+        if size == 0 {
+            return Ok(body);
+        }
+    }
+}
+
 fn request<T: for<'de> Deserialize<'de>>(
     endpoint: &LocalEndpoint,
     expected_uid: u32,
@@ -223,7 +318,7 @@ fn request<T: for<'de> Deserialize<'de>>(
         }
         remaining(deadline)?;
         let mut byte = [0];
-        stream.read_exact(&mut byte)?;
+        read_exact_deadline(&mut stream, &mut byte, deadline)?;
         header.push(byte[0]);
     }
     let text = std::str::from_utf8(&header).map_err(io::Error::other)?;
@@ -232,6 +327,7 @@ fn request<T: for<'de> Deserialize<'de>>(
         return Err(invalid("unsupported HTTP status"));
     }
     let mut length = None;
+    let mut chunked = false;
     for line in lines.filter(|line| !line.is_empty()) {
         let (key, value) = line
             .split_once(':')
@@ -246,7 +342,10 @@ fn request<T: for<'de> Deserialize<'de>>(
             return Err(invalid("content encoding unsupported"));
         }
         if key.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(invalid("transfer encoding unsupported"));
+            if chunked || !value.trim().eq_ignore_ascii_case("chunked") {
+                return Err(invalid("transfer encoding unsupported or duplicated"));
+            }
+            chunked = true;
         }
         if key.eq_ignore_ascii_case("content-length") {
             if length.is_some() {
@@ -263,19 +362,16 @@ fn request<T: for<'de> Deserialize<'de>>(
             length = Some(value);
         }
     }
-    let mut body = vec![0; length.ok_or_else(|| invalid("missing content length"))?];
-    let mut offset = 0;
-    while offset < body.len() {
-        remaining(deadline)?;
-        let read = stream.read(&mut body[offset..])?;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated body",
-            ));
-        }
-        offset += read;
+    if chunked && length.is_some() {
+        return Err(invalid("ambiguous HTTP framing"));
     }
+    let body = if chunked {
+        read_chunked(&mut stream, deadline)?
+    } else {
+        let mut body = vec![0; length.ok_or_else(|| invalid("missing HTTP framing"))?];
+        read_exact_deadline(&mut stream, &mut body, deadline)?;
+        body
+    };
     let response: Envelope<T> = serde_json::from_slice(&body).map_err(io::Error::other)?;
     if response.kind != "sync" || response.status_code != 200 {
         return Err(invalid("unsupported Incus response"));
@@ -371,6 +467,54 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    fn chunked(body: &str) -> String {
+        let split = body.len() / 2;
+        let (first, second) = body.split_at(split);
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: ChUnKeD\r\n\r\n{:X}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",
+            first.len(),
+            second.len()
+        )
+    }
+
+    #[test]
+    fn chunked_fake_incus_responses_regression() {
+        let (endpoint, uid, dir, server) = fixture(vec![chunked(API), chunked(INSTANCE)]);
+        let observed = inspect(&endpoint, uid, "app-1").unwrap();
+        assert_eq!(observed.assessment, EffectiveAssessment::Unsupported);
+        assert_eq!(observed.status, "Running");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /1.0 HTTP/1.1\r\n"));
+        assert!(requests[1].starts_with("GET /1.0/instances/app-1 HTTP/1.1\r\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_ambiguous_malformed_truncated_and_oversize_chunked() {
+        let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let cases = [
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_owned(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_owned(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n".to_owned(),
+            format!("{header}z\r\n"),
+            format!("{header}1;foo=bar\r\na\r\n0\r\n\r\n"),
+            format!("{header}\r\n"),
+            format!("{header}1\r\naX\n0\r\n\r\n"),
+            format!("{header}0\r\nFoo: bar\r\n\r\n"),
+            format!("{header}2\r\na"),
+            format!("{header}1\r\na\r\n0\r\n"),
+            format!("{header}40001\r\n"),
+            format!("{header}fffffffffffffffff\r\n"),
+            format!("{header}{}0\r\n\r\n", "1\r\na\r\n".repeat(MAX_HEADER)),
+        ];
+        for response in cases {
+            let (endpoint, uid, dir, server) = fixture(vec![response]);
+            assert!(inspect(&endpoint, uid, "app-1").is_err());
+            assert_eq!(server.join().unwrap().len(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
     #[test]
     fn rejects_bad_http_and_wrong_daemon_identity() {
