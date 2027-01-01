@@ -6,6 +6,7 @@ pub mod inventory;
 pub mod ipv6_delegation;
 pub mod ipv6_lifetime;
 pub mod ipv6_policy;
+pub mod ipv6_ra_intent;
 pub mod lab_firewall;
 pub mod policy_bundle;
 pub mod policy_evidence;

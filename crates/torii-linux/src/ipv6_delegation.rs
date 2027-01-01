@@ -53,6 +53,10 @@ impl Delegation {
         self.received_at
     }
 
+    pub(crate) const fn deadlines(&self) -> (u64, u64) {
+        (self.preferred_until, self.valid_until)
+    }
+
     /// Sorted assignments; no implicit WAN exposure or inter-LAN access is granted.
     #[must_use]
     pub fn assignments(&self) -> &[Assignment] {

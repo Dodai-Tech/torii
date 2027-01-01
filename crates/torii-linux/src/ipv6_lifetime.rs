@@ -44,6 +44,19 @@ pub struct Intent {
     pub assignment: Assignment,
     /// Desired lifecycle state for this assignment.
     pub lifecycle: Lifecycle,
+    // The binding detects mutation of the public display fields.
+    pub(crate) bound: BoundIntent,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BoundIntent {
+    pub(crate) assignment: Assignment,
+    pub(crate) lifecycle: Lifecycle,
+    pub(crate) epoch: u64,
+    pub(crate) revision: u64,
+    pub(crate) observed_at: u64,
+    pub(crate) preferred_until: u64,
+    pub(crate) valid_until: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +73,8 @@ pub struct Reconciler {
     token: u64,
     last_time: u64,
     generations: Vec<Generation>,
+    // Bound intents from the latest transaction, including forgotten withdrawals.
+    emitted: Vec<BoundIntent>,
 }
 
 impl Reconciler {
@@ -78,6 +93,7 @@ impl Reconciler {
             token: 0,
             last_time: now,
             generations: Vec::new(),
+            emitted: Vec::new(),
         })
     }
 
@@ -85,6 +101,14 @@ impl Reconciler {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(crate) const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn contains_intent(&self, intent: &BoundIntent) -> bool {
+        self.emitted.contains(intent)
     }
 
     /// Reconcile one fresh observation transactionally and return bounded intents.
@@ -121,7 +145,14 @@ impl Reconciler {
         // Generate expiry and retain live generations before testing a replacement.
         for generation in &next {
             if generation.delegation.lifecycle(true, observation.now)? == Lifecycle::Withdraw {
-                append(&mut actions, &generation.delegation, Lifecycle::Withdraw);
+                append(
+                    &mut actions,
+                    &generation.delegation,
+                    Lifecycle::Withdraw,
+                    self.epoch,
+                    revision,
+                    observation.now,
+                );
             }
         }
         if let Update::Delegation(ref delegation) = update
@@ -140,7 +171,14 @@ impl Reconciler {
         match update {
             Update::Withdraw => {
                 for generation in &next {
-                    append(&mut actions, &generation.delegation, Lifecycle::Withdraw);
+                    append(
+                        &mut actions,
+                        &generation.delegation,
+                        Lifecycle::Withdraw,
+                        self.epoch,
+                        revision,
+                        observation.now,
+                    );
                 }
                 next.clear();
             }
@@ -161,9 +199,17 @@ impl Reconciler {
             } else {
                 lifecycle
             };
-            append(&mut actions, &generation.delegation, lifecycle);
+            append(
+                &mut actions,
+                &generation.delegation,
+                lifecycle,
+                self.epoch,
+                revision,
+                observation.now,
+            );
         }
         self.generations = next;
+        self.emitted = actions.iter().map(|action| action.bound.clone()).collect();
         self.revision = revision;
         self.token = observation.token;
         self.last_time = observation.now;
@@ -171,13 +217,30 @@ impl Reconciler {
     }
 }
 
-fn append(out: &mut Vec<Intent>, delegation: &Delegation, lifecycle: Lifecycle) {
+fn append(
+    out: &mut Vec<Intent>,
+    delegation: &Delegation,
+    lifecycle: Lifecycle,
+    epoch: u64,
+    revision: u64,
+    observed_at: u64,
+) {
+    let (preferred_until, valid_until) = delegation.deadlines();
     out.extend(
         delegation
             .assignments()
             .iter()
             .cloned()
             .map(|assignment| Intent {
+                bound: BoundIntent {
+                    assignment: assignment.clone(),
+                    lifecycle,
+                    epoch,
+                    revision,
+                    observed_at,
+                    preferred_until,
+                    valid_until,
+                },
                 assignment,
                 lifecycle,
             }),
