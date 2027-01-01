@@ -7,7 +7,7 @@ export def validate_runner [os: string, uid: string] {
 }
 
 export def cargo_args [] {
-    [test --locked -p torii-gateway --test exclusion --test process_restart]
+    [test --locked -p torii-gateway --test exclusion --test process_restart --test durable_confirmation]
 }
 
 def main [] {

@@ -60,7 +60,7 @@ def "test workflows: gateway process restart is unprivileged Linux only" [] {
     assert equal ($wf.on | columns) ["workflow_dispatch"]
     assert equal $wf.jobs.gateway-process-restart.runs-on "ubuntu-24.04"
     assert equal ($wf.jobs.gateway-process-restart.steps | where {|s| $s.run? != null } | get run) ["nu scripts/ci/gateway_restart.nu"]
-    assert equal (cargo_args) [test --locked -p torii-gateway --test exclusion --test process_restart]
+    assert equal (cargo_args) [test --locked -p torii-gateway --test exclusion --test process_restart --test durable_confirmation]
     validate_runner linux '1000'
     assert error { validate_runner linux '0' }
     assert error { validate_runner macos '1000' }
