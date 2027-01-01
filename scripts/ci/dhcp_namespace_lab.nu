@@ -69,7 +69,7 @@ def run-lab [server: string] {
         print 'dhcp_lab_other_interface_denied=passed'
         $jobs = ($jobs | append (job spawn {
             with-env {TORII_DHCP_RESULT: $result_file, TORII_DHCP_RENEW: $renew_file} {
-                ^ip netns exec $names.lan busybox udhcpc -f -n -t 5 -T 2 -B -i eth0 -p $client_pid -s $hook out+err> $client
+                ^ip netns exec $names.lan busybox udhcpc -f -n -t 5 -T 2 -B -C -i eth0 -p $client_pid -s $hook out+err> $client
             }
         }))
         mut bound = false
@@ -96,6 +96,15 @@ def run-lab [server: string] {
         require ((open --raw $renew_file | str trim) == $lease) 'renewal options differ'
         require (((open --raw $log | split row 'dhcp_lab_reply' | length) - 1) >= 3) 'server did not send renewal ACK'
         print 'dhcp_lab_client_unicast_renewal=passed'
+        # Stop the real client without releasing its lease. The fixed client
+        # reuses its MAC-only identity and sends a broadcast bound REQUEST.
+        checked [kill -TERM $pid] | ignore
+        sleep 1sec
+        let before = (((open --raw $log) | split row 'dhcp_lab_reply' | length) - 1)
+        let rebind = (checked [ip netns exec $names.lan $server --disposable-ci-client])
+        require ($rebind | str contains 'dhcp_lab_synthetic_broadcast_rebind=passed') 'synthetic rebinding ACK missing'
+        require ((((open --raw $log) | split row 'dhcp_lab_reply' | length) - 1) > $before) 'server did not send rebinding ACK'
+        print 'dhcp_lab_broadcast_rebind=passed'
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {

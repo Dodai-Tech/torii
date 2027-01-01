@@ -1,7 +1,7 @@
 //! Opt-in Linux DHCP adapter. Experimental; not a lease authority.
 //!
 //! Binds UDP/67 to a specified interface, receives `IP_PKTINFO`, rejects all
-//! input except scoped direct broadcasts and unicast renewals from UDP/68,
+//! input except scoped direct broadcasts and bound requests from UDP/68,
 //! and scopes replies to the same interface. Callers must
 //! provide valid in-memory sessions, monotonic time and an isolated environment.
 //! No service is started automatically.
@@ -89,8 +89,9 @@ impl LinuxTransport {
     /// Receive one datagram and possibly send one scoped response.
     ///
     /// Only limited-broadcast DISCOVER and selecting REQUEST from source
-    /// `0.0.0.0:68`, and bound requests unicast to the gateway from their
-    /// `ciaddr:68`, are supported. Broadcast rebinding and relays are rejected. The
+    /// `0.0.0.0:68`, and bound requests unicast to the gateway or sent to the
+    /// limited broadcast from their `ciaddr:68`, are supported. Bound requests
+    /// receive a unicast ACK. Relays are rejected. The
     /// configured gateway must be the incoming interface's selected local
     /// address. Session changes can precede a send error; lease state is memory
     /// only and must not be used as a production authority.

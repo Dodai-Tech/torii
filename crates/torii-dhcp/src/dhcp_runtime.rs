@@ -95,7 +95,7 @@ impl DatagramBridge {
             }));
         }
         let request = dhcp_wire::parse(packet)?;
-        if ingress.destination != ingress.gateway
+        if ![ingress.gateway, Ipv4Addr::BROADCAST].contains(&ingress.destination)
             || request.kind != dhcp_wire::Kind::BoundRequest
             || request.client_address != Some(*ingress.peer.ip())
         {
@@ -308,10 +308,6 @@ mod ingress_tests {
                 ..ingress
             },
             Ingress {
-                destination: Ipv4Addr::BROADCAST,
-                ..ingress
-            },
-            Ingress {
                 destination: Ipv4Addr::new(192, 168, 10, 99),
                 ..ingress
             },
@@ -351,6 +347,114 @@ mod ingress_tests {
         assert_eq!(&ack.packet[12..20], &[192, 168, 10, 2, 192, 168, 10, 2]);
         assert_eq!(ack.packet[242], 5);
         assert!(bridge.handle_scoped(&renew, 63, ingress)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn broadcast_rebinding_requires_bound_client_and_unicasts_ack()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::dhcp::Pool;
+        use crate::dhcp_session::Settings;
+        let config =
+            torii_config::parse_config(include_str!("../../torii-config/assets/gateway.toml"))?;
+        let gateway = Ipv4Addr::new(192, 168, 10, 1);
+        let client = Ipv4Addr::new(192, 168, 10, 2);
+        let sessions = Sessions::new(
+            Pool::from_gateway(&config, client, client)?,
+            Settings {
+                server: gateway,
+                capacity: 1,
+                offer_seconds: 10,
+                lease_seconds: 60,
+            },
+        )?;
+        let mut bridge = DatagramBridge::new(sessions);
+        let mut ingress = Ingress {
+            peer: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68),
+            received_index: 3,
+            index: 3,
+            destination: Ipv4Addr::BROADCAST,
+            local: gateway,
+            gateway,
+        };
+        let discover = packet(1, 1, None, &[53, 1, 1, 255]);
+        let select = packet(
+            1,
+            1,
+            None,
+            &[
+                53, 1, 3, 50, 4, 192, 168, 10, 2, 54, 4, 192, 168, 10, 1, 255,
+            ],
+        );
+        let mut rebind = packet(1, 2, Some(2), &[53, 1, 3, 255]);
+        rebind[10] = 128; // ciaddr still takes precedence over the broadcast flag.
+        assert!(bridge.handle_scoped(&discover, 0, ingress)?.is_some());
+        ingress.peer = SocketAddrV4::new(client, 68);
+        assert!(bridge.handle_scoped(&rebind, 1, ingress)?.is_none()); // offered, not committed
+        ingress.peer = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68);
+        assert!(bridge.handle_scoped(&select, 1, ingress)?.is_some());
+        ingress.peer = SocketAddrV4::new(client, 68);
+        for invalid in [
+            Ingress {
+                received_index: 4,
+                ..ingress
+            },
+            Ingress {
+                local: Ipv4Addr::LOCALHOST,
+                ..ingress
+            },
+            Ingress {
+                peer: SocketAddrV4::new(client, 67),
+                ..ingress
+            },
+            Ingress {
+                peer: SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 3), 68),
+                ..ingress
+            },
+            Ingress {
+                destination: Ipv4Addr::new(192, 168, 10, 255),
+                ..ingress
+            },
+            Ingress {
+                peer: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68),
+                ..ingress
+            },
+        ] {
+            assert_eq!(
+                bridge.handle_scoped(&rebind, 100, invalid),
+                Err(SessionError::Packet)
+            );
+        }
+        let mut relay = rebind.clone();
+        relay[24] = 1;
+        assert_eq!(
+            bridge.handle_scoped(&relay, 100, ingress),
+            Err(SessionError::Packet)
+        );
+        let mut malformed = rebind.clone();
+        malformed.pop(); // missing end marker
+        assert_eq!(
+            bridge.handle_scoped(&malformed, 100, ingress),
+            Err(SessionError::Packet)
+        );
+        assert_eq!(
+            bridge.handle_scoped(&select, 100, ingress),
+            Err(SessionError::Packet)
+        );
+        assert!(
+            bridge
+                .handle_scoped(&packet(9, 2, Some(2), &[53, 1, 3, 255]), 2, ingress)?
+                .is_none()
+        );
+        let ack = bridge
+            .handle_scoped(&rebind, 3, ingress)?
+            .ok_or("missing ACK")?;
+        assert_eq!(ack.destination, SocketAddrV4::new(client, 68));
+        assert_eq!(&ack.packet[12..20], &[192, 168, 10, 2, 192, 168, 10, 2]);
+        assert_eq!(ack.packet[242], 5);
+        // A retransmission must not extend the lease.
+        assert!(bridge.handle_scoped(&rebind, 30, ingress)?.is_some());
+        assert!(bridge.handle_scoped(&rebind, 63, ingress)?.is_none());
         Ok(())
     }
 
