@@ -46,6 +46,17 @@
           "description": "IPv4 address assigned to the gateway on the LAN.",
           "type": "string"
         },
+        "dhcp": {
+          "description": "Explicit optional LAN DHCP settings; no listener starts automatically.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawLanDhcp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "interface": {
           "type": "string"
         },
@@ -62,6 +73,90 @@
         "interface",
         "address",
         "prefix"
+      ]
+    },
+    "RawLanDhcp": {
+      "type": "object",
+      "properties": {
+        "capacity": {
+          "description": "Maximum concurrent offers and leases, 1–4096.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "dns": {
+          "description": "Explicit resolver addresses, in advertised preference order.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ipv4"
+          }
+        },
+        "lease_seconds": {
+          "description": "Lease lifetime in seconds, nonzero.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "offer_seconds": {
+          "description": "Offer lifetime in seconds, nonzero.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "pool_end": {
+          "description": "Inclusive last allocatable LAN address.",
+          "type": "string",
+          "format": "ipv4"
+        },
+        "pool_start": {
+          "description": "Inclusive first allocatable LAN address.",
+          "type": "string",
+          "format": "ipv4"
+        },
+        "reservations": {
+          "description": "Fixed in-pool reservations.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RawReservation"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pool_start",
+        "pool_end",
+        "dns",
+        "capacity",
+        "offer_seconds",
+        "lease_seconds"
+      ]
+    },
+    "RawReservation": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string",
+          "format": "ipv4"
+        },
+        "client_id": {
+          "description": "Exact option 61 bytes as 2–255 colon-separated hexadecimal octets.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mac": {
+          "description": "Exactly six colon-separated hexadecimal octets, for clients without option 61.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "address"
       ]
     },
     "Wan": {

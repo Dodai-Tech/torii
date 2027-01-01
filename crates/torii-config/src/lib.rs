@@ -2,6 +2,9 @@
 
 use std::net::Ipv4Addr;
 
+/// LAN DHCP operator configuration and reservation identities.
+pub mod lan_dhcp;
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -10,9 +13,15 @@ pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
 /// Desired gateway settings. Construct via [`parse_config`] to enforce invariants.
 #[derive(Debug)]
-pub struct Config(RawConfig);
+pub struct Config(RawConfig, Option<lan_dhcp::LanDhcp>);
 
 impl Config {
+    /// Optional validated LAN DHCP settings; parsing does not start a service.
+    #[must_use]
+    pub fn lan_dhcp(&self) -> Option<&lan_dhcp::LanDhcp> {
+        self.1.as_ref()
+    }
+
     /// Validated WAN interface name.
     #[must_use]
     pub fn wan_interface(&self) -> &str {
@@ -65,6 +74,8 @@ struct Lan {
     address: String,
     /// LAN network prefix length (1 through 30).
     prefix: u8,
+    /// Explicit optional LAN DHCP settings; no listener starts automatically.
+    dhcp: Option<lan_dhcp::RawLanDhcp>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -131,7 +142,13 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
     if host == 0 || host == host_mask {
         return Err("lan.address: must not be the network or broadcast address".into());
     }
-    Ok(Config(config))
+    let dhcp = config
+        .lan
+        .dhcp
+        .as_ref()
+        .map(|settings| settings.validate(ip, config.lan.prefix))
+        .transpose()?;
+    Ok(Config(config, dhcp))
 }
 
 /// Produce a deterministic description of intent. This never applies changes.

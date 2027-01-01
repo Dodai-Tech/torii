@@ -1,5 +1,5 @@
 # torii-dhcp
 
-Experimental DHCPv4 pool allocation, packet codec with explicit validated LAN and DNS options, in-memory bound-lease renewal, explicit validated fixed reservations, bounded datagram bridge, and an opt-in Linux interface-bound UDP adapter. Initial acquisition passed in the live Linux namespace fixture; and direct unicast renewal passed in the live Linux namespace fixture. Reservation tests are offline only. Leases are not persistent. Do not use as a production lease authority. See `docs/dhcp.md` for the precise transport and safety limitations.
+Experimental DHCPv4 pool allocation, packet codec with explicit validated LAN and DNS options, in-memory bound-lease renewal, explicit validated fixed reservations, bounded datagram bridge, and an opt-in Linux interface-bound UDP adapter. Initial acquisition passed in the live Linux namespace fixture; and direct unicast renewal passed in the live Linux namespace fixture. Operator TOML can explicitly construct configured sessions without opening a socket. Reservation and TOML bridge tests are offline only. Leases are not persistent. Do not use as a production lease authority. See `docs/dhcp.md` for the precise transport and safety limitations.
 
 See the workspace README for current status and verification.

@@ -1,5 +1,7 @@
 //! Experimental DHCPv4 allocation, wire codec, sessions and loopback harness.
 pub use torii_config::Config;
+pub mod configured;
+
 pub mod dhcp;
 pub mod dhcp_runtime;
 pub mod dhcp_session;
