@@ -1,6 +1,6 @@
 use std/assert
 use runner.nu *
-use ../ci/wan_dhcp_namespace_lab.nu [matching-lease-count reconciliation-records]
+use ../ci/wan_dhcp_namespace_lab.nu [matching-lease-count reconciliation-records phase_sequence]
 
 def "test WAN lab: count only leases with every expected network option" [] {
     let lease = 'lease address=198.18.0.20 netmask=255.255.255.0 router=198.18.0.1 dns=198.18.0.53 server=198.18.0.1 renew_in=60 rebind_in=105 expires_in=120'
@@ -18,6 +18,10 @@ def "test WAN lab: replay only ordered real supervisor records" [] {
     assert error { reconciliation-records $"($lease)\nwithdraw reason=startup\nwithdraw reason=shutdown" }
     assert error { reconciliation-records $"withdraw reason=startup\n($lease)" }
     assert error { reconciliation-records $"withdraw reason=startup\n($lease | str replace 'dns=198.18.0.53' 'dns=198.18.0.54')\nwithdraw reason=shutdown" }
+}
+
+def "test WAN lab: replay and live phases use separate invocations" [] {
+    assert equal (phase_sequence) [replay live]
 }
 
 def main [] { run-tests }

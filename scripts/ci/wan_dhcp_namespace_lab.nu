@@ -19,6 +19,9 @@ def await-marker [file: string, marker: string, message: string] {
     error make {msg: $message}
 }
 
+# Each invocation of run-lab creates and tears down its own namespaces.
+export def phase_sequence [] { [replay live] }
+
 # Match all fixed network settings, not merely the presence of a lease record.
 export def matching-lease-count [log: string] {
     $log | lines | where {|line| $line | str starts-with 'lease address=198.18.0.20 netmask=255.255.255.0 router=198.18.0.1 dns=198.18.0.53 server=198.18.0.1 renew_in=' } | length
@@ -46,7 +49,7 @@ def await-leases [file: string, count: int, iterations: int] {
     error make {msg: $"foreground WAN service did not emit ($count) matching leases"}
 }
 
-def run-lab [fixture: string] {
+def run-lab [fixture: string, live: bool] {
     let id = (random uuid | str substring 0..7 | str replace --all '-' '')
     let server = $"tw($id)s"
     let client = $"tw($id)c"
@@ -58,6 +61,8 @@ def run-lab [fixture: string] {
     let capture = ($dir | path join capture.log)
     let acquisition_capture = ($dir | path join acquisition.log)
     let socket_trace = ($dir | path join socket.trace)
+    let live_log = ($dir | path join live.log)
+    let live_capture = ($dir | path join live-capture.log)
     let foreground_log = ($dir | path join foreground.log)
     let foreground_capture = ($dir | path join foreground-capture.log)
     let stop = ($dir | path join stop)
@@ -95,76 +100,95 @@ def run-lab [fixture: string] {
             ^ip netns exec $server dnsmasq --no-daemon --user=root --group=root --conf-file=/dev/null --port=0 --no-resolv --no-hosts --bind-interfaces --interface=eth0 --dhcp-range=198.18.0.20,198.18.0.20,255.255.255.0,2m --dhcp-option=3,198.18.0.1 --dhcp-option=6,198.18.0.53 $"--dhcp-leasefile=($leases)" --log-dhcp --log-facility=- out+err> $server_log
         }))
         await-marker $server_log 'started' 'dnsmasq did not start'
-        # Independent packet capture verifies the renew request is unicast,
-        # not merely inferred from the client's state machine.
-        $jobs = ($jobs | append (job spawn {
-            ^ip netns exec $server tcpdump -l -n -i eth0 -c 1 'udp and src host 198.18.0.20 and dst host 198.18.0.1 and dst port 67' out+err> $capture
-        }))
-        await-marker $capture 'listening on eth0' 'tcpdump did not start'
-        # Fixed synthetic fixture traffic only. Capture both directions at the
-        # client to distinguish server transmission from veth delivery; successful
-        # socket calls include IP_PKTINFO and source metadata for admission diagnosis.
-        $jobs = ($jobs | append (job spawn {
-            ^ip netns exec $client tcpdump -l -n -e -vv -i eth0 -c 16 'udp and (port 67 or 68)' out+err> $acquisition_capture
-        }))
-        await-marker $acquisition_capture 'listening on eth0' 'client tcpdump did not start'
-        $jobs = ($jobs | append (job spawn {
-            ^ip netns exec $client strace -qq -e trace=recvmsg,sendmsg -e status=successful -s 64 -o $socket_trace $fixture --disposable-ci-vm $assigned out+err> $client_log
-        }))
-        await-marker $client_log 'wan_lab_acquired_preaddress=passed' 'pre-address DHCP acquisition failed'
-        require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'acquisition unexpectedly configured an address'
-        print 'wan_lab_acquired_preaddress=passed'
-        checked [ip -n $client addr add 198.18.0.20/24 dev eth0] | ignore
-        '' | save $assigned
-        await-marker $client_log 'wan_lab_client_renewal_ack=passed' 'real server renewal did not complete'
-        await-marker $capture '198.18.0.20.68 > 198.18.0.1.67' 'unicast renewal packet not observed'
-        await-marker $client_log 'wan_lab_simulated_expiry=passed' 'simulated expiry event not emitted'
-        print 'wan_lab_unicast_renewal=passed'
-        print 'wan_lab_simulated_expiry=passed'
-        # Repeat using the actual foreground binary and real elapsed time. The
-        # socket fixture drops its socket before its final marker, so UDP/68 is free.
-        checked [ip -n $client addr del 198.18.0.20/24 dev eth0] | ignore
-        let before_service = (do { ^ip -n $client -4 route get 198.18.0.1 } | complete)
-        require ($before_service.exit_code != 0) 'unexpected route to server before foreground acquisition'
-        require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'foreground client already has an IPv4 address'
-        $jobs = ($jobs | append (job spawn {
-            ^ip netns exec $server tcpdump -l -n -i eth0 -c 1 'udp and src host 198.18.0.20 and dst host 198.18.0.1 and dst port 67' out+err> $foreground_capture
-        }))
-        await-marker $foreground_capture 'listening on eth0' 'foreground tcpdump did not start'
-        $jobs = ($jobs | append (job spawn {
-            ^ip netns exec $client $fixture --disposable-ci-supervise $stop out+err> $foreground_log
-        }))
-        await-leases $foreground_log 1 300
-        require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'foreground service unexpectedly configured an address'
-        print 'wan_lab_foreground_preaddress=passed'
-        checked [ip -n $client addr add 198.18.0.20/24 dev eth0] | ignore
-        # dnsmasq's fixed 2-minute lease has T1 near 60 seconds; wait for
-        # both the real unicast packet and a second validated lease record.
-        await-leases $foreground_log 2 1000
-        await-marker $foreground_capture '198.18.0.20.68 > 198.18.0.1.67' 'foreground unicast renewal packet not observed'
-        require ((open --raw $foreground_log) | str contains 'withdraw reason=startup') 'startup withdrawal missing'
-        print 'wan_lab_foreground_unicast_renewal=passed'
-        '' | save $stop
-        await-marker $foreground_log 'wan_lab_foreground_shutdown=passed' 'foreground WAN service did not shut down cleanly'
-        require ((open --raw $foreground_log) | str contains 'withdraw reason=shutdown') 'shutdown withdrawal missing'
-        print 'wan_lab_foreground_stdin_eof=passed'
-        # Feed exact captured supervisor records to a fixed in-namespace executor.
-        # Preserve a distinct address and route across both withdrawal paths.
-        checked [ip -n $client addr del 198.18.0.20/24 dev eth0] | ignore
-        checked [ip -n $client addr add 203.0.113.5/32 dev lo] | ignore
-        checked [ip -n $client route add blackhole 203.0.113.0/24 table 101] | ignore
-        let records = (reconciliation-records (open --raw $foreground_log))
-        let reconcile = ($fixture | path dirname | path join wan_reconcile_lab)
-        let reconciled = (do { $records | ^ip netns exec $client $reconcile --disposable-ci-vm } | complete)
-        if $reconciled.exit_code != 0 { error make {msg: $"WAN reconcile fixture failed: ($reconciled.stderr)"} }
-        for marker in ['wan_reconcile_apply=passed' 'wan_reconcile_expiry=passed' 'wan_reconcile_eof_withdrawal=passed' 'wan_reconcile_live_broadcast_route=passed' 'wan_reconcile_live_apply=passed' 'wan_reconcile_live_sigkill_withdrawal=passed'] {
-            require ($reconciled.stdout | str contains $marker) $"missing ($marker)"
-            print $marker
+        if $live {
+            # This phase gets its own dnsmasq, veth, route and client namespace;
+            # no earlier address or route add/delete can affect its kernel state.
+            checked [ip -n $client addr add 203.0.113.5/32 dev lo] | ignore
+            checked [ip -n $client route add blackhole 203.0.113.0/24 table 101] | ignore
+            $jobs = ($jobs | append (job spawn {
+                ^ip netns exec $client tcpdump -l -n -e -vv -s 256 -i eth0 -c 24 'udp and (port 67 or 68)' out+err> $live_capture
+            }))
+            await-marker $live_capture 'listening on eth0' 'live tcpdump did not start'
+            let reconcile = ($fixture | path dirname | path join wan_reconcile_lab)
+            let live_result = (do { ^ip netns exec $client $reconcile --disposable-ci-live } | complete)
+            $"($live_result.stdout)\n($live_result.stderr)" | save --force $live_log
+            require ($live_result.exit_code == 0) $"live reconcile fixture failed: ($live_result.stderr)"
+            for marker in ['wan_reconcile_live_apply=passed' 'wan_reconcile_live_sigkill_withdrawal=passed'] {
+                require ($live_result.stdout | str contains $marker) $"missing ($marker)"
+                print $marker
+            }
+        } else {
+            # Independent packet capture verifies the renew request is unicast,
+            # not merely inferred from the client's state machine.
+            $jobs = ($jobs | append (job spawn {
+                ^ip netns exec $server tcpdump -l -n -i eth0 -c 1 'udp and src host 198.18.0.20 and dst host 198.18.0.1 and dst port 67' out+err> $capture
+            }))
+            await-marker $capture 'listening on eth0' 'tcpdump did not start'
+            # Fixed synthetic fixture traffic only. Capture both directions at the
+            # client to distinguish server transmission from veth delivery; successful
+            # socket calls include IP_PKTINFO and source metadata for admission diagnosis.
+            $jobs = ($jobs | append (job spawn {
+                ^ip netns exec $client tcpdump -l -n -e -vv -i eth0 -c 16 'udp and (port 67 or 68)' out+err> $acquisition_capture
+            }))
+            await-marker $acquisition_capture 'listening on eth0' 'client tcpdump did not start'
+            $jobs = ($jobs | append (job spawn {
+                ^ip netns exec $client strace -qq -e trace=recvmsg,sendmsg -e status=successful -s 64 -o $socket_trace $fixture --disposable-ci-vm $assigned out+err> $client_log
+            }))
+            await-marker $client_log 'wan_lab_acquired_preaddress=passed' 'pre-address DHCP acquisition failed'
+            require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'acquisition unexpectedly configured an address'
+            print 'wan_lab_acquired_preaddress=passed'
+            checked [ip -n $client addr add 198.18.0.20/24 dev eth0] | ignore
+            '' | save $assigned
+            await-marker $client_log 'wan_lab_client_renewal_ack=passed' 'real server renewal did not complete'
+            await-marker $capture '198.18.0.20.68 > 198.18.0.1.67' 'unicast renewal packet not observed'
+            await-marker $client_log 'wan_lab_simulated_expiry=passed' 'simulated expiry event not emitted'
+            print 'wan_lab_unicast_renewal=passed'
+            print 'wan_lab_simulated_expiry=passed'
+            # Repeat using the actual foreground binary and real elapsed time. The
+            # socket fixture drops its socket before its final marker, so UDP/68 is free.
+            checked [ip -n $client addr del 198.18.0.20/24 dev eth0] | ignore
+            let before_service = (do { ^ip -n $client -4 route get 198.18.0.1 } | complete)
+            require ($before_service.exit_code != 0) 'unexpected route to server before foreground acquisition'
+            require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'foreground client already has an IPv4 address'
+            $jobs = ($jobs | append (job spawn {
+                ^ip netns exec $server tcpdump -l -n -i eth0 -c 1 'udp and src host 198.18.0.20 and dst host 198.18.0.1 and dst port 67' out+err> $foreground_capture
+            }))
+            await-marker $foreground_capture 'listening on eth0' 'foreground tcpdump did not start'
+            $jobs = ($jobs | append (job spawn {
+                ^ip netns exec $client $fixture --disposable-ci-supervise $stop out+err> $foreground_log
+            }))
+            await-leases $foreground_log 1 300
+            require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'foreground service unexpectedly configured an address'
+            print 'wan_lab_foreground_preaddress=passed'
+            checked [ip -n $client addr add 198.18.0.20/24 dev eth0] | ignore
+            # dnsmasq's fixed 2-minute lease has T1 near 60 seconds; wait for
+            # both the real unicast packet and a second validated lease record.
+            await-leases $foreground_log 2 1000
+            await-marker $foreground_capture '198.18.0.20.68 > 198.18.0.1.67' 'foreground unicast renewal packet not observed'
+            require ((open --raw $foreground_log) | str contains 'withdraw reason=startup') 'startup withdrawal missing'
+            print 'wan_lab_foreground_unicast_renewal=passed'
+            '' | save $stop
+            await-marker $foreground_log 'wan_lab_foreground_shutdown=passed' 'foreground WAN service did not shut down cleanly'
+            require ((open --raw $foreground_log) | str contains 'withdraw reason=shutdown') 'shutdown withdrawal missing'
+            print 'wan_lab_foreground_stdin_eof=passed'
+            # Feed exact captured supervisor records to a fixed in-namespace executor.
+            # Preserve a distinct address and route across both withdrawal paths.
+            checked [ip -n $client addr del 198.18.0.20/24 dev eth0] | ignore
+            checked [ip -n $client addr add 203.0.113.5/32 dev lo] | ignore
+            checked [ip -n $client route add blackhole 203.0.113.0/24 table 101] | ignore
+            let records = (reconciliation-records (open --raw $foreground_log))
+            let reconcile = ($fixture | path dirname | path join wan_reconcile_lab)
+            let reconciled = (do { $records | ^ip netns exec $client $reconcile --disposable-ci-vm } | complete)
+            if $reconciled.exit_code != 0 { error make {msg: $"WAN reconcile fixture failed: ($reconciled.stderr)"} }
+            for marker in ['wan_reconcile_apply=passed' 'wan_reconcile_expiry=passed' 'wan_reconcile_eof_withdrawal=passed'] {
+                require ($reconciled.stdout | str contains $marker) $"missing ($marker)"
+                print $marker
+            }
         }
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {
-        for file in [$server_log $client_log $capture $acquisition_capture $socket_trace $foreground_log $foreground_capture] { if ($file | path exists) { print -e (open --raw $file) } }
+        for file in [$server_log $client_log $capture $acquisition_capture $socket_trace $foreground_log $foreground_capture $live_log $live_capture] { if ($file | path exists) { print -e (open --raw $file) } }
         if $client in $created {
             # Diagnose reverse-path filtering without weakening it or changing routes.
             for command in [
@@ -196,7 +220,7 @@ def run-lab [fixture: string] {
     if $rm_error != '' { $failures = ($failures | append $rm_error) }
     if ($failures | is-not-empty) { error make {msg: $"cleanup failed: ($failures | str join '; '); lab error: ($result.error)"} }
     if not $result.ok { error make {msg: $result.error} }
-    print 'wan_lab=passed'
+    print (if $live { 'wan_lab_live_phase=passed' } else { 'wan_lab_replay_phase=passed' })
 }
 
 def main [--inside, --fixture: string] {
@@ -206,7 +230,8 @@ def main [--inside, --fixture: string] {
     if $inside {
         require ((^id -u | str trim) == '0') 'requires root inside disposable VM'
         require ($fixture != null) 'requires prebuilt fixture binary'
-        run-lab $fixture
+        for phase in (phase_sequence) { run-lab $fixture ($phase == 'live') }
+        print 'wan_lab=passed'
     } else {
         ^cargo build --locked -p torii-dhcp --example wan_namespace_lab --example wan_reconcile_lab --bin torii-wan-dhcp
         ^sudo -n apt-get update -qq

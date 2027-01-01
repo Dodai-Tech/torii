@@ -29,29 +29,42 @@ fn read_record(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     }
 }
 
-// Restore only the fixed fixture route, never an unexpected or duplicate route.
 #[cfg(any(target_os = "linux", test))]
-fn fixture_broadcast_route(listing: &str) -> io::Result<bool> {
-    match listing.trim() {
-        "" => Ok(false),
-        "broadcast 255.255.255.255 dev eth0 scope link" => Ok(true),
-        _ => Err(io::Error::other("unexpected broadcast route")),
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Replay,
+    Live,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn fixture_mode(args: &[String]) -> Option<Mode> {
+    match args {
+        [arg] if arg == "--disposable-ci-vm" => Some(Mode::Replay),
+        [arg] if arg == "--disposable-ci-live" => Some(Mode::Live),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fixture_broadcast_route, read_record};
+    use super::{Mode, fixture_mode, read_record};
     use std::io::{BufReader, Cursor};
 
     #[test]
-    fn broadcast_route_recreation_rejects_foreign_or_duplicate_routes() {
-        assert_eq!(fixture_broadcast_route("").ok(), Some(false));
-        let expected = "broadcast 255.255.255.255 dev eth0 scope link\n";
-        assert_eq!(fixture_broadcast_route(expected).ok(), Some(true));
-        assert!(fixture_broadcast_route("broadcast 255.255.255.255 dev eth1 scope link").is_err());
-        assert!(fixture_broadcast_route(&format!("{expected}{expected}")).is_err());
-        assert!(fixture_broadcast_route("unicast 255.255.255.255 dev eth0 scope link").is_err());
+    fn live_and_replay_are_distinct_fixed_modes() {
+        assert_eq!(
+            fixture_mode(&["--disposable-ci-vm".into()]),
+            Some(Mode::Replay)
+        );
+        assert_eq!(
+            fixture_mode(&["--disposable-ci-live".into()]),
+            Some(Mode::Live)
+        );
+        assert_eq!(fixture_mode(&[]), None);
+        assert_eq!(
+            fixture_mode(&["--disposable-ci-live".into(), "eth1".into()]),
+            None
+        );
     }
 
     #[test]
@@ -83,7 +96,7 @@ mod tests {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{fixture_broadcast_route, read_record};
+    use super::{Mode, fixture_mode, read_record};
     use std::{
         cell::RefCell,
         io::{self, BufReader, Read, Write},
@@ -256,6 +269,8 @@ mod linux {
     // The local reader detects gross queue delays, but the fixture cannot prove
     // a hard producer-to-reader scheduling bound under arbitrary host stalls.
     fn live_producer(index: u32) -> io::Result<()> {
+        let mut records_seen = 0_u32;
+        let mut startup_seen = false;
         let binary = std::env::current_exe()?
             .parent()
             .and_then(Path::parent)
@@ -306,6 +321,7 @@ mod linux {
                 }
                 match receiver.recv_timeout(Duration::from_millis(50)) {
                     Ok(Message::Line(read_at, line)) => {
+                        records_seen = records_seen.saturating_add(1);
                         let now = boot_seconds()?;
                         if now.saturating_sub(read_at) > 2 || child.0.try_wait()?.is_some() {
                             return Err(io::Error::other("late record or dead producer"));
@@ -313,6 +329,7 @@ mod linux {
                         if line == "withdraw reason=startup" && !startup {
                             reconciler.record(now, true, &line)?;
                             startup = true;
+                            startup_seen = true;
                         } else if startup && line.starts_with("lease ") {
                             reconciler.record(now, true, &line)?;
                             break;
@@ -350,6 +367,13 @@ mod linux {
             println!("wan_reconcile_live_sigkill_withdrawal=passed");
             Ok(())
         })();
+        // Report bounded metadata only; never dump untrusted producer records.
+        if result.is_err() {
+            eprintln!(
+                "live diagnostics: records={records_seen} startup_seen={startup_seen} child_status={:?}",
+                child.0.try_wait()
+            );
+        }
         // Explicit cleanup even on an earlier fixture error; Drop is not enough.
         match (result, reconciler.shutdown()) {
             (Err(error), Err(cleanup)) => Err(io::Error::other(format!(
@@ -361,7 +385,9 @@ mod linux {
     }
 
     pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
-        if std::env::args().skip(1).collect::<Vec<_>>() != ["--disposable-ci-vm"]
+        let args = std::env::args().skip(1).collect::<Vec<_>>();
+        let mode = fixture_mode(&args);
+        if mode.is_none()
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
             || std::env::var("GITHUB_EVENT_NAME").as_deref() != Ok("workflow_dispatch")
@@ -370,6 +396,12 @@ mod linux {
             return Err(
                 io::Error::other("requires disposable hosted VM and separate namespace").into(),
             );
+        }
+        if mode == Some(Mode::Live) {
+            state(false)?;
+            let index = nix::net::if_::if_nametoindex("eth0").map_err(io::Error::other)?;
+            live_producer(index)?;
+            return Ok(());
         }
         let mut input = String::new();
         io::stdin().take(4097).read_to_string(&mut input)?;
@@ -441,46 +473,6 @@ mod linux {
             return Err(io::Error::other("DNS slot not cleared on withdrawal").into());
         }
         println!("wan_reconcile_eof_withdrawal=passed");
-        // Linux can remove the fixture's limited-broadcast route when the last
-        // eth0 IPv4 address is deleted during replay. Restore only that fixed
-        // route, without replacing an unexpected route or installing a server
-        // reverse route. This is a lab prerequisite, not WAN provisioning.
-        let route = || {
-            ip(&[
-                "-4",
-                "route",
-                "show",
-                "table",
-                "local",
-                "exact",
-                "255.255.255.255/32",
-            ])
-        };
-        if !fixture_broadcast_route(&route()?)? {
-            ip(&[
-                "-4",
-                "route",
-                "add",
-                "broadcast",
-                "255.255.255.255/32",
-                "dev",
-                "eth0",
-            ])?;
-        }
-        if !fixture_broadcast_route(&route()?)? {
-            return Err(io::Error::other("fixture broadcast route missing").into());
-        }
-        let server_route = Command::new("ip")
-            .args(["-4", "route", "get", ROUTER])
-            .output()?;
-        if server_route.status.code() != Some(2)
-            || !String::from_utf8_lossy(&server_route.stderr).contains("Network is unreachable")
-        {
-            return Err(io::Error::other("server route lookup did not report unreachable").into());
-        }
-        state(false)?;
-        println!("wan_reconcile_live_broadcast_route=passed");
-        live_producer(index)?;
         Ok(())
     }
 }
