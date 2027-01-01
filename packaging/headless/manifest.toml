@@ -1,0 +1,14 @@
+schema = 1
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+
+[[binaries]]
+crate = "torii"
+bin = "torii"
+
+[[binaries]]
+crate = "torii-dhcp"
+bin = "torii-lan-dhcp"
+
+[[binaries]]
+crate = "torii-controller"
+bin = "torii-status"

@@ -1,6 +1,6 @@
 # Deployment targets and verification
 
-Torii is a **configuration preview and read-only inventory prototype**, not a router or controller yet. It does not configure interfaces, forward packets, provide DHCP, or enforce firewall rules. A successful build or preview does not protect a network. Keep an existing router in service; do not expose this prototype to the Internet or install it as a gateway.
+Torii has experimental networking components and a loopback-only read-only status service, but is **not a production router or controller**. Its firewall previews do not enforce policy; experimental DHCP requires explicit startup. A successful build or preview does not protect a network. Keep an existing router in service; do not expose this prototype to the Internet or install it as a gateway.
 
 ## Target hardware and roles
 
@@ -8,8 +8,8 @@ Torii is a **configuration preview and read-only inventory prototype**, not a ro
 |---|---|---|
 | Raspberry Pi | A Pi capable of running a **64-bit ARM Linux OS** (`aarch64`); for a future gateway, use its Ethernet port plus a second Linux-compatible Ethernet adapter, such as USB Ethernet. Check driver, power supply and throughput for the actual adapter. | ARM64 Linux executable cross-built, not run on a Pi. 32-bit Pi OS is not covered. |
 | Laptop, PC or server | 64-bit x86 Linux or 64-bit ARM Linux; a future physical gateway needs two independently usable network interfaces for WAN and LAN. USB Ethernet can supply the second port where supported. Keep local console access for recovery. | x86-64 and ARM64 Linux executables cross-built, not run on these Linux devices. |
-| Proxmox or other virtualization host | For a future gateway, a Linux VM with two virtual NICs connected to separate isolated test networks and a VM console. A controller-only LXC is a future separate role; it would share the host kernel. | No VM, LXC, routing or controller tested. |
-| Controller-only machine | Eventually manage gateways separately without handling their packets. A gateway should keep its last applied configuration when its controller is down. | No controller, API or dashboard exists yet. |
+| Proxmox or other virtualization host | For a future gateway, a Linux VM with two virtual NICs connected to separate isolated test networks and a VM console. A controller-only LXC is a future separate role; it would share the host kernel. | Namespace and disposable Incus labs have run on GitHub-hosted Linux; Proxmox integration and a production gateway have not. |
+| Controller-only machine | Eventually manage gateways separately without handling their packets. A gateway should keep its last applied configuration when its controller is down. | A loopback-only read-only mTLS status service is tested; enrollment, configuration management and a deployed controller do not exist yet. |
 
 A single physical NIC can be split with VLAN-aware hardware, but that is a later configuration and not a substitute for isolated testing. Wi-Fi clients and access points require separate supported hardware or integration; the current prototype does not manage either. Hardware compatibility, performance, power-loss recovery and wireless support are unverified.
 
@@ -40,6 +40,19 @@ nu scripts/ci/build_release.nu aarch64-unknown-linux-musl --zig
 The output binaries are `target/<target>/release/torii`. Nushell and Zig are build tools, not runtime dependencies of the resulting binary. To smoke-test a build, copy the matching binary and the example configuration to an **isolated matching Linux machine**, then run the commands above as an ordinary user (using the copied paths). Do not execute an ARM binary on x86-64 without an appropriate emulator, and do not infer working routing from this smoke test.
 
 At commit `724d6ba`, both commands succeeded on an Apple Silicon macOS development host with cached dependencies; `file` identified each output as a statically linked 64-bit ELF for its target architecture. The initial combined run timed out during ARM64 linking; the ARM64 command succeeded when rerun separately. Neither binary was executed on Linux or a Raspberry Pi, and no CI release was verified by those local builds.
+
+## Opt-in headless staging
+
+The regular GitHub and Gitea release pipelines still package only `torii`. The separate developer-only [headless manifest](../packaging/headless/manifest.toml) lists `torii`, `torii-lan-dhcp`, and `torii-status` for x86-64 and ARM64 Linux musl. No workflow publishes this bundle, and no installation, credentials, service units, or network startup are included. Keep it confined to an approved disposable test VM.
+
+With Rust 1.90.0, the relevant installed target, Zig, cargo-zigbuild and Nushell, **explicitly** build the desired target and then stage its already-built binaries into a new directory:
+
+```text
+cargo +1.90.0 zigbuild --release --locked --target x86_64-unknown-linux-musl -p torii --bin torii -p torii-dhcp --bin torii-lan-dhcp -p torii-controller --bin torii-status
+nu scripts/ci/stage_headless.nu x86_64-unknown-linux-musl --out /absolute/path/to/new-headless-stage
+```
+
+Substitute `aarch64-unknown-linux-musl` for ARM64. The stage script copies from `target/<target>/release`, refuses an existing output, and does not compile, install or start anything. Source paths and parents must be trusted; it is not a privileged installer or a race-free filesystem security boundary. It does not check binary architecture, freshness, provenance, or signatures. The staged README describes suggested operator paths; configuration and credentials are deliberately not bundled. See [DHCP](dhcp.md) and [controller status](controller-status.md) for shutdown, permissions and interoperability limits. Neither host workflow invokes this opt-in staging path, so release assets and tag/publish behavior remain unchanged. The manifest and staging tests passed locally with fixture files; a Rust 1.90 macOS release build of all three targets passed, but Linux Rust 1.90 targets were not installed and the staged Linux bundle was not cross-built or run for this change.
 
 ## Isolated VM topology for later gateway work
 
