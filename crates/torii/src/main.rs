@@ -4,7 +4,9 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-const HELP: &str = "torii — gateway configuration tools\n\nUsage: torii <validate|plan|firewall-preview> <config.toml>\n       torii interfaces\n       torii status-publish <config.toml> <gateway-id> </absolute/snapshot.pb>\n       torii --help | --version\n\nOnly status-publish writes a local snapshot; no command changes networking.";
+mod preflight;
+
+const HELP: &str = "torii — gateway configuration tools\n\nUsage: torii <validate|plan|firewall-preview> <config.toml>\n       torii interfaces\n       torii preflight <config.toml> </absolute/stage-dir> </absolute/state-dir>\n       torii status-publish <config.toml> <gateway-id> </absolute/snapshot.pb>\n       torii --help | --version\n\nOnly status-publish writes a local snapshot; no command changes networking.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -21,6 +23,32 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("interfaces: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let [command, config, stage, state] = args.as_slice()
+        && command == "preflight"
+    {
+        return match read_config(std::path::Path::new(config))
+            .and_then(|text| torii::parse_config(&text).map_err(io::Error::other))
+        {
+            Ok(config) => {
+                let inventory = torii::inventory::inventory().ok();
+                print!(
+                    "{}",
+                    preflight::report(
+                        &config,
+                        inventory.as_deref(),
+                        std::path::Path::new(stage),
+                        std::path::Path::new(state)
+                    )
+                );
+                // A checklist cannot establish production readiness.
+                ExitCode::FAILURE
+            }
+            Err(error) => {
+                eprintln!("preflight: {error}");
                 ExitCode::FAILURE
             }
         };

@@ -163,3 +163,29 @@ fn status_publish_real_inventory_to_private_directory() {
     assert_eq!(snapshot.inventory_availability, 1);
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn preflight_never_greenlights_and_invalid_config_produces_no_report() {
+    let input = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/gateway.toml");
+    let output = bin()
+        .args(["preflight", input, "relative-stage", "relative-state"])
+        .output()
+        .expect("preflight");
+    assert_eq!(output.status.code(), Some(1));
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains("NOT READY"));
+    assert!(report.contains("interface ownership"));
+    assert!(report.contains("service supervision"));
+    assert!(report.contains("staging path"));
+    let output = bin()
+        .args([
+            "preflight",
+            "missing-file.toml",
+            "relative-stage",
+            "relative-state",
+        ])
+        .output()
+        .expect("preflight");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
