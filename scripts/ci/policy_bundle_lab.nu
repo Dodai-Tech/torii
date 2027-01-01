@@ -54,7 +54,25 @@ def same-snapshots [dir: string, left: string, right: string] {
     }
 }
 
-def run-lab [bundle: string, fixture: string] {
+def wait-marker [dir: string, name: string] {
+    for _ in 0..299 {
+        let path = ($dir | path join $name)
+        if ($path | path exists) {
+            require ((open --raw $path) == "ok\n") $"unexpected marker ($name)"
+            return
+        }
+        sleep 100ms
+    }
+    error make {msg: $"timed out waiting for ($name)"}
+}
+
+def send-marker [dir: string, name: string] {
+    let tmp = ($dir | path join $"($name).tmp")
+    "ok\n" | save --raw $tmp
+    mv $tmp ($dir | path join $name)
+}
+
+def run-lab [bundle: string, fixture: string, coordinator: string] {
     let id = (random uuid | str substring 0..7 | str replace --all '-' '')
     let n = {gateway: $"bp($id)g", allowed: $"bp($id)a", other: $"bp($id)o", wan: $"bp($id)w", c1: $"bp($id)1", c2: $"bp($id)2", c3: $"bp($id)3"}
     let dir = (checked [mktemp -d /tmp/torii-bundle.XXXXXXXX] | str trim)
@@ -211,6 +229,51 @@ def run-lab [bundle: string, fixture: string] {
         ping-probe $n.allowed 198.18.0.2 '-4' true
         ping-probe $n.allowed 2001:db8:1::1 '-6' false
         print 'bundle_update_rollback_exact=passed'
+
+        # A non-networking coordinator communicates only fixed requests through
+        # this private fixture directory. This parent remains the sole namespace
+        # policy owner and waits for each nft child before acknowledging it.
+        for name in [gateway input ipv6] {
+            cp ($dir | path join $"saved-($name)") ($dir | path join $"candidate-expected-($name)")
+            cp ($dir | path join $"baseline-($name)") ($dir | path join $"saved-($name)")
+        }
+        let coord = ($dir | path join coordinator)
+        mkdir $coord
+        $jobs = ($jobs | append (job spawn { ^$coordinator $coord out+err> ($coord | path join log) }))
+        wait-marker $coord candidate-request
+        require (($coord | path join coordinator-journal | path exists)) 'coordinator did not journal before candidate'
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir baseline observed
+        let staged = (checked [$bundle candidate $dir])
+        let applied = (do { $staged | ^ip netns exec $n.gateway nft -f - } | complete)
+        require ($applied.exit_code == 0) $"coordinator candidate apply failed: ($applied.stderr)"
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir candidate-expected observed
+        require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'coordinator candidate changed unrelated table'
+        send-marker $coord candidate-ack
+        wait-marker $coord candidate-ready
+        tcp-probe $n.allowed $fixture tcp-lan false
+        tcp-probe $n.other $fixture tcp-lan true
+        print 'bundle_coordinator_candidate=passed'
+        for name in [gateway input ipv6] {
+            cp ($dir | path join $"candidate-expected-($name)") ($dir | path join $"saved-($name)")
+        }
+        send-marker $coord expire
+        wait-marker $coord baseline-request
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir candidate-expected observed
+        let restore = (checked [$bundle baseline $dir])
+        let restored = (do { $restore | ^ip netns exec $n.gateway nft -f - } | complete)
+        require ($restored.exit_code == 0) $"coordinator restore failed: ($restored.stderr)"
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir baseline observed
+        require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'coordinator restore changed unrelated table'
+        tcp-probe $n.allowed $fixture tcp-lan true
+        tcp-probe $n.other $fixture tcp-lan false
+        ping-probe $n.allowed 198.18.0.2 '-4' true
+        send-marker $coord baseline-ack
+        wait-marker $coord complete
+        print 'bundle_coordinator_deadline_restore=passed'
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok and ($log | path exists) { print -e (open --raw $log) }
@@ -237,11 +300,13 @@ def main [--inside] {
     cd $root
     let bundle = ($root | path join target debug examples policy_bundle_lab)
     let fixture = ($root | path join target debug examples input_namespace_lab)
+    let coordinator = ($root | path join target debug examples bundle_coordinator_lab)
     if $inside {
         require ((^id -u | str trim) == '0') 'requires root inside disposable VM'
-        run-lab $bundle $fixture
+        run-lab $bundle $fixture $coordinator
     } else {
         ^cargo build --locked -p torii-linux --example policy_bundle_lab --example input_namespace_lab
+        ^cargo build --locked -p torii --example bundle_coordinator_lab
         ^sudo -n apt-get update -qq
         ^sudo -n apt-get install -y -qq nftables iproute2 iputils-ping procps
         ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside
