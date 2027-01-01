@@ -1,0 +1,45 @@
+# Offline contract only: not a service manager configuration or an installer.
+schema = 1
+autostart = false
+installation = false
+config_root = "/etc/torii"
+state_root = "/var/lib/torii"
+
+[[services]]
+name = "lan-dhcp"
+binary = "torii-lan-dhcp"
+argv = ["<absolute-gateway-toml>"]
+identity = "dedicated-non-root"
+capabilities = ["CAP_NET_BIND_SERVICE", "CAP_NET_RAW"]
+stdin = "hold-open-close-to-stop"
+restart = "manual"
+readiness = "not-provided"
+admission = "explicit-lan-interface-and-config"
+failure_domain = "lan-dhcp"
+state = "volatile-no-reboot-restoration"
+
+[[services]]
+name = "wan-dhcp"
+binary = "torii-wan-dhcp"
+argv = ["<wan-interface>", "<wan-mac>", "--link-layer"]
+identity = "dedicated-non-root"
+capabilities = ["CAP_NET_BIND_SERVICE", "CAP_NET_RAW"]
+stdin = "hold-open-close-to-stop"
+restart = "manual"
+readiness = "not-provided"
+admission = "explicit-wan-interface-and-mac"
+failure_domain = "wan-dhcp"
+state = "volatile-withdraw-on-loss-or-staleness"
+
+[[services]]
+name = "status"
+binary = "torii-status"
+argv = ["<absolute-status-toml>"]
+identity = "dedicated-non-root"
+capabilities = []
+stdin = "hold-open-close-to-stop"
+restart = "manual"
+readiness = "not-provided"
+admission = "loopback-mtls-bounded"
+failure_domain = "status"
+state = "trusted-private-snapshot-and-credentials"

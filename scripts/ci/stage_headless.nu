@@ -1,5 +1,6 @@
 #!/usr/bin/env nu
 # Opt-in developer staging only. Never installs, starts or publishes services.
+use supervision_contract.nu [contract validate]
 
 export def manifest [] {
     open ($env.CURRENT_FILE | path dirname | path join .. .. packaging headless manifest.toml)
@@ -9,6 +10,7 @@ export def manifest [] {
 # trusted; this is a build helper, not a race-free privileged installer.
 export def stage [target: string, source_root: string, destination: string] {
     let manifest = (manifest)
+    validate (contract)
     if $manifest.schema != 1 or $target not-in $manifest.targets {
         error make {msg: "unsupported headless manifest or target"}
     }
@@ -31,6 +33,7 @@ export def stage [target: string, source_root: string, destination: string] {
     let readme = ($env.CURRENT_FILE | path dirname | path join .. .. packaging headless README.md)
     cp $readme ($destination | path join README.md)
     cp ($env.CURRENT_FILE | path dirname | path join .. .. packaging headless manifest.toml) ($destination | path join manifest.toml)
+    cp ($env.CURRENT_FILE | path dirname | path join .. .. packaging headless supervision.toml) ($destination | path join supervision.toml)
 }
 
 def main [target: string, --source-root: string = "target", --out: string] {

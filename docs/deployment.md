@@ -63,3 +63,15 @@ isolated upstream/test VM -- [test WAN bridge] -- Torii Linux VM -- [test LAN br
 ```
 
 The two bridges must be separate, isolated from production and from the Internet. Connect the gateway VM's two virtual NICs to their respective test bridges; keep a hypervisor console for recovery. Do not attach this prototype to a real WAN or change the Proxmox host's own management interface. Future apply work needs explicit tests of WAN and LAN isolation, forwarded traffic, host protection, rollback after a bad change, and operation during controller loss before hardware deployment. This topology is a test plan, not an implemented installer or a claim that Torii currently routes.
+
+### Supervision contract (offline only)
+
+The staged bundle includes a checked [supervision contract](../packaging/headless/supervision.toml)
+for the three explicitly selected foreground services. It is not a service-manager
+unit or installer, and does not create paths, grant capabilities, start processes,
+or assert operational readiness. Run `nu scripts/ci/supervision_contract.nu` in a
+trusted checkout to check it against the current reviewed service boundaries.
+The [headless README](../packaging/headless/README.md#offline-supervision-contract)
+explains the required open-stdin/EOF stop handshake, per-service failure domains,
+capability ceiling, private path assumptions, lease-loss quarantine and WAN
+withdrawal. No supervisor integration has been run or verified.

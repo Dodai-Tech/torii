@@ -49,6 +49,7 @@ def "test headless: offline stage and failures do not clobber" [] {
         assert equal (open --raw ($out | path join bin torii-status) | str trim) 'status'
         assert equal (open --raw ($out | path join bin torii-wan-dhcp) | str trim) 'wan'
         assert equal ((open ($out | path join manifest.toml)).schema) 1
+        assert equal ((open ($out | path join supervision.toml)).schema) 1
         assert (($out | path join README.md) | path exists)
         assert error { stage $target ($dir | path join source) $out }
         assert equal (open --raw ($out | path join bin torii) | str trim) 'torii'
