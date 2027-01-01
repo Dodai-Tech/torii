@@ -2,6 +2,7 @@
 /dist/
 /RELEASE_NOTES.md
 /fuzz/target/
+/experiments/torii-console/target/
 /fuzz/corpus/
 /fuzz/artifacts/
 .DS_Store
