@@ -766,3 +766,151 @@ fn linux_publisher_to_foreground_refresh_end_to_end() {
     cleanup.child = None;
     assert!(TcpStream::connect(address).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep process, mTLS request and drain assertions in one end-to-end sequence"
+)]
+fn sigterm_mode_keeps_running_with_closed_stdin_and_drains() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Cleanup(std::path::PathBuf, Option<Child>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.1 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("torii-status-signal-{}-{id}", std::process::id()));
+    std::fs::create_dir(&dir).expect("tempdir");
+    let mut cleanup = Cleanup(dir.clone(), None);
+    let ca = authority();
+    let (cert, key) = leaf(&ca, ExtendedKeyUsagePurpose::ServerAuth);
+    let (client_cert, client_key) = leaf(&ca, ExtendedKeyUsagePurpose::ClientAuth);
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).expect("root");
+    let client = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("versions")
+    .with_root_certificates(roots)
+    .with_client_auth_cert(vec![client_cert], client_key)
+    .expect("client auth");
+    std::fs::write(dir.join("cert.der"), cert.as_ref()).expect("cert");
+    std::fs::write(dir.join("key.der"), key.secret_der()).expect("key");
+    std::fs::write(dir.join("ca.der"), ca.cert.der().as_ref()).expect("ca");
+    std::fs::write(
+        dir.join("snapshot.pb"),
+        GatewayStatus::default().encode_to_vec(),
+    )
+    .expect("snapshot");
+    let path = |name| dir.join(name).display().to_string();
+    let config = format!(
+        "listen = '127.0.0.1:0'\nmax_workers = 2\nserver_cert_der = '{}'\nserver_key_pkcs8_der = '{}'\nclient_ca_der = ['{}']\nsnapshot_protobuf = '{}'\n",
+        path("cert.der"),
+        path("key.der"),
+        path("ca.der"),
+        path("snapshot.pb")
+    );
+    let config_path = dir.join("config.toml");
+    std::fs::write(&config_path, config).expect("config");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torii-status"))
+        .arg("--sigterm")
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start");
+    let stdout = child.stdout.take().expect("stdout");
+    cleanup.1 = Some(child);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = tx.send(result);
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("startup deadline")
+        .expect("read");
+    let address: std::net::SocketAddr = line
+        .split_whitespace()
+        .nth(2)
+        .expect("address")
+        .parse()
+        .expect("socket");
+    assert!(address.ip().is_loopback());
+    let socket = TcpStream::connect(address).expect("connect");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .expect("timeout");
+    let client = Arc::new(client);
+    let conn = ClientConnection::new(
+        Arc::clone(&client),
+        ServerName::try_from("localhost").expect("name"),
+    )
+    .expect("TLS");
+    let mut tls = StreamOwned::new(conn, socket);
+    tls.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("request");
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).expect("response");
+    assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+    let socket = TcpStream::connect(address).expect("in-flight connection");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .expect("timeout");
+    let conn = ClientConnection::new(client, ServerName::try_from("localhost").expect("name"))
+        .expect("TLS");
+    let mut in_flight = StreamOwned::new(conn, socket);
+    in_flight
+        .write_all(b"GET /v1/status HTTP/1.1\r\nHost:")
+        .expect("partial request");
+    in_flight
+        .flush()
+        .expect("TLS handshake and partial request");
+    let child = cleanup.1.as_mut().expect("child");
+    assert!(
+        child.try_wait().expect("status").is_none(),
+        "closed stdin must not stop signal mode"
+    );
+    assert!(
+        Command::new("/bin/kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status()
+            .expect("signal")
+            .success()
+    );
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        child.try_wait().expect("draining status").is_none(),
+        "in-flight request should drain"
+    );
+    drop(in_flight);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "SIGTERM shutdown timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+    cleanup.1 = None;
+    assert!(TcpStream::connect(address).is_err());
+    println!("controller_sigterm_closed_stdin=passed");
+}

@@ -50,16 +50,41 @@ fn bounded_read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
 
 fn run() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let config = args.next().ok_or_else(|| {
+    let first = args.next().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: torii-status /absolute/path/config.toml",
+            "usage: torii-status [--sigterm] /absolute/path/config.toml",
         )
     })?;
+    let sigterm = first == "--sigterm";
+    let config = if sigterm {
+        args.next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing config path"))?
+    } else {
+        first
+    };
     if args.next().is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected exactly one config path",
+        ));
+    }
+    // Block before initializing TLS or starting any worker: all future threads
+    // inherit the mask and a pending SIGTERM is consumed by the waiter.
+    #[cfg(target_os = "linux")]
+    let signal_set = if sigterm {
+        let mut set = nix::sys::signal::SigSet::empty();
+        set.add(nix::sys::signal::Signal::SIGTERM);
+        set.thread_block().map_err(io::Error::other)?;
+        Some(set)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    if sigterm {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--sigterm is supported only on Linux",
         ));
     }
     let text = bounded_read(Path::new(&config), 16_384)?;
@@ -99,20 +124,55 @@ fn run() -> io::Result<()> {
         endpoint = endpoint.with_file_snapshot(source);
     }
     let service = StatusService::bind(config.listen, config.max_workers, endpoint)?;
-    println!(
-        "listening on {} (press Enter or close stdin to stop)",
-        service.local_addr()?
-    );
-    io::stdout().flush()?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&shutdown);
+    #[cfg(target_os = "linux")]
+    let waiter = if let Some(set) = signal_set {
+        Some(
+            thread::Builder::new()
+                .name("torii-sigterm".into())
+                .spawn(move || {
+                    let result = set.wait().map_err(io::Error::other);
+                    signal.store(true, Ordering::Release);
+                    result.map(|_| ())
+                })?,
+        )
+    } else {
+        spawn_stdin_waiter(signal)?;
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    spawn_stdin_waiter(signal)?;
+    println!(
+        "listening on {} ({})",
+        service.local_addr()?,
+        if sigterm {
+            "SIGTERM to stop"
+        } else {
+            "press Enter or close stdin to stop"
+        }
+    );
+    io::stdout().flush()?;
+    let result = service.run(&shutdown);
+    #[cfg(target_os = "linux")]
+    if result.is_ok()
+        && let Some(waiter) = waiter
+    {
+        waiter
+            .join()
+            .map_err(|_| io::Error::other("signal waiter panicked"))??;
+    }
+    result
+}
+
+fn spawn_stdin_waiter(signal: Arc<AtomicBool>) -> io::Result<()> {
     thread::Builder::new()
         .name("torii-stdin".into())
         .spawn(move || {
             let _ = io::stdin().read(&mut [0u8; 1]);
             signal.store(true, Ordering::Release);
         })?;
-    service.run(&shutdown)
+    Ok(())
 }
 
 fn main() -> io::Result<()> {

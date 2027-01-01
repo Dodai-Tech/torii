@@ -104,10 +104,24 @@ without a response; the kernel listen backlog is OS-controlled. The existing
 five-second absolute I/O deadline applies to every worker. Type Enter or close
 standard input for graceful shutdown: the listener stops accepting and waits for
 active workers to finish or time out. **EOF also stops the server**; an unattended
-supervisor must keep stdin open and close it for graceful shutdown. No signal
-handler is installed; SIGTERM/SIGKILL do not provide this drain guarantee. Loopback
-scope still permits access from other local processes, and client certificates do
-not provide per-client authorization or revocation checking.
+supervisor must keep stdin open and close it for graceful shutdown. The default
+mode does not handle SIGTERM. On Linux only, `torii-status --sigterm
+/absolute/path/status.toml` explicitly selects signal-driven shutdown: stdin is
+ignored, SIGTERM is blocked before TLS initialization and future worker threads
+and consumed by a dedicated `sigwait` thread, then the listener stops accepting
+and joins active workers. A SIGTERM delivered before the process has blocked it
+can still terminate it without drain, and SIGKILL never drains. The caller must
+also ensure a normal inherited SIGTERM disposition and signal mask; this mode
+does not validate or repair supervisor signal policy. Startup, stdout,
+filesystem operations and scheduler delays are not bounded by the socket I/O
+deadline; a supervisor must impose its own timeout and escalation, and cannot
+infer a hard process-exit deadline from this mode. This is not a service-manager
+integration. Loopback scope still permits access from other local processes, and
+client certificates do not provide per-client authorization or revocation checking.
+
+The new Linux-only loopback subprocess test uses closed stdin, mTLS and SIGTERM
+with an in-flight partial request. It has been cross-compiled but has not yet run
+on Linux; actual signal delivery and drain in the hosted workflow remain unverified.
 
 Localhost tests cover the binary with generated certificates and snapshot,
 mutual-TLS access, shutdown, capacity rejection, and worker timeout. The manually
