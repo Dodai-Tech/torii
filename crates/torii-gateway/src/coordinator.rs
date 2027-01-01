@@ -34,6 +34,7 @@ pub trait Clock {
 pub struct Coordinator<E, C> {
     path: PathBuf,
     known_good: String,
+    pending_candidate: Option<String>,
     tx: Transaction,
     executor: E,
     clock: C,
@@ -88,6 +89,14 @@ impl<E: Executor, C: Clock, G> GuardedCoordinator<E, C, G> {
     /// See [`Coordinator::confirm`].
     pub fn confirm(&mut self, revision: Revision) -> io::Result<()> {
         self.coordinator.confirm(revision)
+    }
+
+    /// Durably confirm a candidate while retaining the recovery guard.
+    ///
+    /// # Errors
+    /// See [`Coordinator::confirm_durable`].
+    pub fn confirm_durable(&mut self, revision: Revision) -> io::Result<()> {
+        self.coordinator.confirm_durable(revision)
     }
 
     /// Poll the coordinator deadline while retaining the recovery guard.
@@ -147,6 +156,7 @@ impl<E: Executor, C: Clock> Coordinator<E, C> {
         Ok(Self {
             path,
             known_good,
+            pending_candidate: None,
             tx: Transaction::new(revision),
             executor,
             clock,
@@ -185,9 +195,71 @@ impl<E: Executor, C: Clock> Coordinator<E, C> {
     ///
     /// # Errors
     /// Returns an error for an unreadable or invalid journal or failed restoration.
-    pub fn recover(path: impl Into<PathBuf>, mut executor: E, clock: C) -> io::Result<Self> {
+    pub fn recover(path: impl Into<PathBuf>, executor: E, clock: C) -> io::Result<Self> {
         let path = path.into();
         let record = recovery::load(&path)?;
+        Self::recover_pending(path, record, executor, clock)
+    }
+
+    /// Recover either a legacy pending record or an opt-in confirmed snapshot.
+    ///
+    /// Prior operations must be quiesced and the restored host state verified by
+    /// the executor. A failed or ambiguous confirmation may leave either record;
+    /// reopening reconciles by restoring the complete record that survived.
+    /// Legacy [`Self::recover`] rejects the confirmed format rather than guessing.
+    ///
+    /// # Errors
+    /// Returns an error for an unreadable or invalid record or failed restoration.
+    pub fn recover_durable(
+        path: impl Into<PathBuf>,
+        mut executor: E,
+        clock: C,
+    ) -> io::Result<Self> {
+        let path = path.into();
+        match recovery::load_either(&path)? {
+            recovery::Loaded::Pending(record) => {
+                Self::recover_pending(path, record, executor, clock)
+            }
+            recovery::Loaded::Confirmed(record) => {
+                executor.apply(&parse(record.config())?)?;
+                Ok(Self {
+                    path,
+                    known_good: record.config().to_owned(),
+                    pending_candidate: None,
+                    tx: Transaction::new(record.revision()),
+                    executor,
+                    clock,
+                    last_tick: None,
+                    sealed: false,
+                })
+            }
+        }
+    }
+
+    /// Acquire and retain the caller's guard across durable recovery and use.
+    ///
+    /// # Errors
+    /// Returns an error if acquiring the guard or restoring the journal fails.
+    pub fn recover_durable_guarded<G>(
+        path: impl Into<PathBuf>,
+        executor: E,
+        clock: C,
+        acquire: impl FnOnce() -> io::Result<G>,
+    ) -> io::Result<GuardedCoordinator<E, C, G>> {
+        let guard = acquire()?;
+        let coordinator = Self::recover_durable(path, executor, clock)?;
+        Ok(GuardedCoordinator {
+            coordinator,
+            _guard: guard,
+        })
+    }
+
+    fn recover_pending(
+        path: PathBuf,
+        record: Journal,
+        mut executor: E,
+        clock: C,
+    ) -> io::Result<Self> {
         executor.apply(&parse(record.last_good_config())?)?;
         let mut tx = Transaction::new(record.last_good_revision());
         tx.begin(
@@ -213,6 +285,7 @@ impl<E: Executor, C: Clock> Coordinator<E, C> {
         Ok(Self {
             path,
             known_good: record.last_good_config().to_owned(),
+            pending_candidate: None,
             tx,
             executor,
             clock,
@@ -316,6 +389,7 @@ impl<E: Executor, C: Clock> Coordinator<E, C> {
                 "candidate expired and was restored",
             ));
         }
+        self.pending_candidate = Some(candidate.to_owned());
         Ok(())
     }
 
@@ -346,6 +420,40 @@ impl<E: Executor, C: Clock> Coordinator<E, C> {
             io::ErrorKind::TimedOut,
             "candidate expired and was restored",
         ))
+    }
+
+    /// Confirm a candidate and atomically persist its revision and configuration.
+    ///
+    /// This opt-in path retains the current configuration as the next baseline.
+    /// The confirmation deadline is checked when confirmation is accepted, not
+    /// when its filesystem sync finishes. An I/O error is ambiguous: this
+    /// coordinator stays sealed and recovery must restore the surviving record.
+    /// Recovery restores the prior baseline if the pending record survives, or
+    /// the candidate if the confirmed record survives. A lost response does not
+    /// imply failure. Legacy recovery rejects the confirmed format.
+    ///
+    /// # Errors
+    /// Returns an error on a wrong revision/phase, expiry, regression, failed
+    /// restore, or invalid/failed checkpoint write. On a write error no further
+    /// mutation is permitted until recovery.
+    pub fn confirm_durable(&mut self, revision: Revision) -> io::Result<()> {
+        if self.sealed {
+            return Err(io::Error::other(
+                "coordinator sealed; reconcile before confirmation",
+            ));
+        }
+        let candidate = self
+            .pending_candidate
+            .clone()
+            .ok_or_else(|| io::Error::other("no candidate snapshot to confirm"))?;
+        self.confirm(revision)?;
+        // confirm seals before this fallible write; never reopen on an error.
+        let record = recovery::Confirmed::new(revision, candidate.clone())?;
+        recovery::store_confirmed(&self.path, &record)?;
+        self.known_good = candidate;
+        self.pending_candidate = None;
+        self.sealed = false;
+        Ok(())
     }
 
     /// Poll the clock and restore an expired candidate. The caller must poll;

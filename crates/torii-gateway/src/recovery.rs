@@ -17,6 +17,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 const FORMAT_VERSION: u8 = 1;
+const CONFIRMED_VERSION: u8 = 2;
 const MAX_JOURNAL_BYTES: u64 = 256 * 1024;
 #[cfg(unix)]
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -80,12 +81,78 @@ impl Journal {
     }
 }
 
+/// A validated, atomically committed snapshot, not proof of host state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Confirmed {
+    version: u8,
+    revision: u64,
+    config: String,
+}
+
+impl Confirmed {
+    pub(crate) fn new(revision: u64, config: String) -> io::Result<Self> {
+        let record = Self {
+            version: CONFIRMED_VERSION,
+            revision,
+            config,
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        if self.version != CONFIRMED_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid confirmed journal version",
+            ));
+        }
+        crate::parse_config(&self.config)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(())
+    }
+
+    pub(crate) const fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub(crate) fn config(&self) -> &str {
+        &self.config
+    }
+}
+
+pub(crate) enum Loaded {
+    Pending(Journal),
+    Confirmed(Confirmed),
+}
+
+pub(crate) fn load_either(path: &Path) -> io::Result<Loaded> {
+    let text = read_text(path)?;
+    // Strict full decoding for each version, not a permissive migration.
+    if let Ok(record) = toml::from_str::<Journal>(&text) {
+        record.validate()?;
+        return Ok(Loaded::Pending(record));
+    }
+    let record: Confirmed =
+        toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    record.validate()?;
+    Ok(Loaded::Confirmed(record))
+}
+
 /// Load a bounded journal. Missing, invalid, unknown-version and truncated files
 /// are errors; no such case implies that the host is safe or idle.
 ///
 /// # Errors
 /// Returns an I/O or invalid-data error; callers must block mutations.
 pub fn load(path: &Path) -> io::Result<Journal> {
+    let text = read_text(path)?;
+    let record: Journal =
+        toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    record.validate()?;
+    Ok(record)
+}
+
+fn read_text(path: &Path) -> io::Result<String> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(MAX_JOURNAL_BYTES + 1)
@@ -96,12 +163,7 @@ pub fn load(path: &Path) -> io::Result<Journal> {
             "recovery journal too large",
         ));
     }
-    let text =
-        std::str::from_utf8(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let record: Journal =
-        toml::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    record.validate()?;
-    Ok(record)
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Atomically replace the journal after writing and syncing a same-directory
@@ -117,9 +179,29 @@ pub fn load(path: &Path) -> io::Result<Journal> {
 /// sync, rename, or directory-sync failure.
 #[cfg(unix)]
 pub fn store(path: &Path, record: &Journal) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     record.validate()?;
     let text = toml::to_string(record).map_err(io::Error::other)?;
+    atomic_store(path, &text)
+}
+
+#[cfg(unix)]
+pub(crate) fn store_confirmed(path: &Path, record: &Confirmed) -> io::Result<()> {
+    record.validate()?;
+    let text = toml::to_string(record).map_err(io::Error::other)?;
+    atomic_store(path, &text)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn store_confirmed(_path: &Path, _record: &Confirmed) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "journal storage requires Unix",
+    ))
+}
+
+#[cfg(unix)]
+fn atomic_store(path: &Path, text: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     if text.len() as u64 > MAX_JOURNAL_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
