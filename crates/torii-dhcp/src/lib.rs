@@ -29,3 +29,6 @@ mod wan_frame;
 
 /// Experimental scoped WAN configuration reconciliation.
 pub mod wan_reconcile;
+
+/// Offline evidence comparison for scoped WAN resource ownership.
+pub mod wan_ownership;
