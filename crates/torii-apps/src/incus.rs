@@ -3,6 +3,9 @@
 //! This is an incomplete preview, not an installer or a provisionable request:
 //! it intentionally includes no storage or network devices.
 
+/// Injected, opt-in lifecycle boundary for existing instances.
+pub mod backend;
+
 /// Offline lifecycle plans for catalog-backed app proposals.
 pub mod lifecycle;
 
