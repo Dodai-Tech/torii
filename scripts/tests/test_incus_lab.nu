@@ -89,4 +89,13 @@ def "test coexistence: check same topology at all lifecycle stages" [] {
     assert equal ($source | split row 'forwarding_checks $topology' | length) 4
 }
 
+def "test inspection: fixed helper runs only after fixture starts" [] {
+    let source = (open --raw ($env.CURRENT_FILE | path dirname | path join .. ci incus_lab.nu))
+    let build = ($source | str index-of '^cargo build --locked -p torii-apps --example incus_inspection_lab')
+    let start = ($source | str index-of '^sudo -n incus start $name')
+    let inspect = ($source | str index-of '^sudo -n ./target/debug/examples/incus_inspection_lab $env.GITHUB_RUN_ID $env.GITHUB_RUN_ATTEMPT')
+    let stop = ($source | str index-of '^sudo -n incus stop $name --force')
+    assert ($build != -1 and $start < $inspect and $inspect < $stop)
+}
+
 def main [] { run-tests }

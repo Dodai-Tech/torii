@@ -160,6 +160,9 @@ def lab [name: string, temp: string, topology: record] {
     if not (unprivileged_uid_map (^sudo -n incus exec $name -- cat /proc/self/uid_map)) {
         error make {msg: "container does not have an unprivileged root UID map"}
     }
+    # The helper targets only the package's local socket and this run's fixed
+    # instance name. Inspection is read-only and cannot establish isolation.
+    ^sudo -n ./target/debug/examples/incus_inspection_lab $env.GITHUB_RUN_ID $env.GITHUB_RUN_ATTEMPT
     address_app $name
     wait_systemd $name
     ^sudo -n incus exec $name -- mkdir -p /opt/AdGuardHome /var/lib/torii-adguard
@@ -232,6 +235,7 @@ def main [] {
     let result = (try {
         cd $root
         ^cargo build --locked
+        ^cargo build --locked -p torii-apps --example incus_inspection_lab
         let preview = (do { ^./target/debug/torii firewall-preview ($root | path join examples gateway.toml) } | complete)
         if $preview.exit_code != 0 { error make {msg: $"Torii preview failed: ($preview.stderr)"} }
         install_dependencies
