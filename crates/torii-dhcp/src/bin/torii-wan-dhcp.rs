@@ -471,6 +471,120 @@ mod service {
             Ok(())
         }
 
+        // These tests connect real producer serialization to the real consumer,
+        // but the transport events, delivery and continuous clock are synthetic.
+        #[derive(Clone, Default)]
+        struct RecordingExecutor(
+            std::rc::Rc<std::cell::RefCell<Vec<Option<torii_dhcp::wan_reconcile::Configuration>>>>,
+        );
+
+        impl torii_dhcp::wan_reconcile::Executor for RecordingExecutor {
+            fn replace(
+                &mut self,
+                _: &torii_dhcp::wan_reconcile::Scope,
+                desired: Option<&torii_dhcp::wan_reconcile::Configuration>,
+            ) -> io::Result<()> {
+                self.0.borrow_mut().push(desired.cloned());
+                Ok(())
+            }
+        }
+
+        fn jump_records() -> io::Result<Vec<String>> {
+            let mut renewed = lease();
+            renewed.renew_at = 40;
+            renewed.rebind_at = 60;
+            renewed.expires_at = 80;
+            let mut f = Fake {
+                events: VecDeque::from([Event::Lease(lease()), Event::Lease(renewed)]),
+                ..Fake::default()
+            };
+            let mut samples = VecDeque::from([0, 0, 7, 21, 27]);
+            let mut out = Vec::new();
+            let stop = AtomicBool::new(false);
+            let waits = Cell::new(0);
+            drive(
+                &mut f,
+                &mut out,
+                &stop,
+                || Ok(samples.pop_front().expect("bounded clock samples")),
+                || Ok([1; 4]),
+                |_| {
+                    waits.set(waits.get() + 1);
+                    if waits.get() == 2 {
+                        stop.store(true, Ordering::Release);
+                    }
+                },
+            )?;
+            assert!(samples.is_empty());
+            Ok(String::from_utf8(out)
+                .map_err(io::Error::other)?
+                .lines()
+                .map(str::to_owned)
+                .collect())
+        }
+
+        fn consumer() -> io::Result<(
+            torii_dhcp::wan_reconcile::Reconciler<RecordingExecutor>,
+            RecordingExecutor,
+        )> {
+            use torii_dhcp::wan_reconcile::{Reconciler, Scope};
+            let executor = RecordingExecutor::default();
+            let reconciler = Reconciler::new(
+                executor.clone(),
+                Scope {
+                    interface_index: 2,
+                    route_table: 100,
+                    dns_slot: "wan".into(),
+                },
+                vec![],
+                0,
+                2,
+                10,
+                100,
+            )?;
+            Ok((reconciler, executor))
+        }
+
+        #[test]
+        fn producer_jump_records_use_remaining_time_for_consumer_acquisition_and_renewal()
+        -> io::Result<()> {
+            let lines = jump_records()?;
+            assert_eq!(lines.len(), 4);
+            assert_eq!(lines[0], "withdraw reason=startup");
+            assert!(lines[1].ends_with("renew_in=13 rebind_in=23 expires_in=33"));
+            assert!(lines[2].ends_with("renew_in=13 rebind_in=33 expires_in=53"));
+            assert_eq!(lines[3], "withdraw reason=shutdown");
+            let (mut reconciler, executor) = consumer()?;
+            reconciler.record(0, true, &lines[0])?;
+            reconciler.record(7, true, &lines[1])?;
+            for time in [12, 17, 22] {
+                reconciler.tick(time, true)?;
+            }
+            reconciler.record(27, true, &lines[2])?;
+            assert!(executor.0.borrow().last().is_some_and(Option::is_some));
+            // Renewal expires no later than its producer deadline less delivery bound.
+            for time in [37, 47, 57, 67, 77] {
+                reconciler.tick(time, true)?;
+            }
+            assert!(reconciler.tick(78, true).is_err());
+            assert!(executor.0.borrow().last().is_some_and(Option::is_none));
+            Ok(())
+        }
+
+        #[test]
+        fn consumer_suspend_jump_withdraws_and_fences_queued_renewal() -> io::Result<()> {
+            let lines = jump_records()?;
+            let (mut reconciler, executor) = consumer()?;
+            reconciler.record(0, true, &lines[0])?;
+            reconciler.record(7, true, &lines[1])?;
+            // A jump beyond the polling bound is stale even while producer is alive.
+            assert!(reconciler.tick(27, true).is_err());
+            assert!(executor.0.borrow().last().is_some_and(Option::is_none));
+            assert!(reconciler.record(28, true, &lines[2]).is_err());
+            assert!(executor.0.borrow().last().is_some_and(Option::is_none));
+            Ok(())
+        }
+
         #[cfg(target_os = "linux")]
         #[test]
         fn linux_boot_clock_is_available_and_nondecreasing() -> io::Result<()> {
