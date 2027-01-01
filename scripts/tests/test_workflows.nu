@@ -89,8 +89,10 @@ def "test workflows: the Console gate is a separate hosted Linux job" [] {
     assert equal $rust.uses "dtolnay/rust-toolchain@master"
     assert equal ($rust.with.toolchain | into string) $msrv
     assert equal $rust.with.components "rustfmt,clippy"
-    # apt installs before anything compiles; the gate is one Nushell entry point.
-    assert equal ($wf.jobs.desktop.steps | where {|s| $s.run? != null } | get run) ["nu scripts/ci/apt.nu" "nu scripts/ci/console_linux.nu"]
+    let steps = $wf.jobs.desktop.steps | where {|s| $s.run? != null }
+    assert equal ($steps | get run) ["nu scripts/ci/apt.nu" "nu scripts/tools.nu ensure cargo-deny" "nu scripts/ci/console_linux.nu"]
+    assert equal $steps.1.env.RUSTUP_TOOLCHAIN "stable"
+    assert equal ($steps.2.env?.RUSTUP_TOOLCHAIN? | default null) null
 }
 
 def "test workflows: the Console gate is GitHub only and keeps its own policy" [] {

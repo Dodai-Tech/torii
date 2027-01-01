@@ -45,6 +45,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # Build the audit tool with stable; the Console itself stays on its MSRV.
+      - uses: dtolnay/rust-toolchain@stable
       # @master + toolchain, not @1.90: Dependabot would bump a version ref.
       # The Console manifest declares its own rust-version; the gate runs on it.
       - uses: dtolnay/rust-toolchain@master
@@ -60,5 +62,9 @@ jobs:
           version: "0.116.1"
       - name: Install system packages
         run: nu scripts/ci/apt.nu
+      - name: Install dependency audit tool
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: nu scripts/tools.nu ensure cargo-deny
       - name: Console format, Clippy, tests and dependency policy
         run: nu scripts/ci/console_linux.nu

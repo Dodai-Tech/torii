@@ -37,8 +37,9 @@ which fails on the first problem and prints `console_linux=passed` at the end:
 2. `cargo clippy --locked --manifest-path experiments/torii-console/Cargo.toml --all-targets -- -D warnings`
 3. `cargo test --locked --manifest-path experiments/torii-console/Cargo.toml`
 4. `cargo deny --manifest-path experiments/torii-console/Cargo.toml --config experiments/torii-console/deny.toml check`
-   (advisories, licences, bans, sources; `cargo-deny` is installed on demand, as
-   the root gate does for `cargo-machete`)
+   (advisories, licences, bans, sources). Hosted CI installs `cargo-deny` with
+   stable Rust because the tool itself requires a newer compiler than the Console.
+   The Console build and tests still use Rust 1.90.
 
 Run it locally with `nu scripts/ci/console_linux.nu` (add `--skip-deny` if
 `cargo-deny` is not installed). `just test-console` runs only step 3. A local run
