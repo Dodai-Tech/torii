@@ -8,5 +8,7 @@ pub use torii_linux::{firewall, inventory, lab_firewall};
 /// Offline DNS rollout to DHCP option previews.
 pub mod dns_lease_preview;
 pub mod status;
+/// Offline status snapshot handoff comparison.
+pub mod status_handoff;
 #[cfg(unix)]
 pub mod status_publish;
