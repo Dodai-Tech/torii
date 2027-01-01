@@ -9,3 +9,5 @@ The [VLAN and guest-zone plan](../../docs/vlan-plan.md) validates offline intent
 The separate [IPv6 block preview](../../docs/ipv6-policy.md) is deliberately disruptive and offline only. It does not configure IPv6 or make the default firewall protect it.
 
 See the workspace README for current status and verification.
+
+The experimental [`policy_bundle`](../../docs/policy-bundle.md) API composes an explicit standalone IPv4 INPUT/forwarding and IPv6 block **first-install preview**. Its combined batch has not been tested with nftables; it neither applies policy nor supports Site Mesh or VLAN composition.
