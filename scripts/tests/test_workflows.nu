@@ -8,6 +8,7 @@ use std/assert
 use runner.nu *
 use ../ci/deps_update.nu [LOCKFILES]
 use ../ci/site_mesh_lab.nu [NOREN_REV node-config]
+use ../ci/gateway_restart.nu [cargo_args validate_runner]
 use ../project.nu [SHELL_BOOTSTRAP]
 
 def root [] { $env.CURRENT_FILE | path dirname | path join ".." ".." }
@@ -52,6 +53,17 @@ def "test workflows: Incus lab is manual and GitHub hosted only" [] {
     let run_steps = ($wf.jobs.incus-lab.steps | where {|s| $s.run? != null } | get run)
     assert equal $run_steps ["nu scripts/ci/incus_lab.nu"]
     assert equal $wf.permissions.contents "read"
+}
+
+def "test workflows: gateway process restart is unprivileged Linux only" [] {
+    let wf = open (root | path join .github workflows incus-lab.yml)
+    assert equal ($wf.on | columns) ["workflow_dispatch"]
+    assert equal $wf.jobs.gateway-process-restart.runs-on "ubuntu-24.04"
+    assert equal ($wf.jobs.gateway-process-restart.steps | where {|s| $s.run? != null } | get run) ["nu scripts/ci/gateway_restart.nu"]
+    assert equal (cargo_args) [test --locked -p torii-gateway --test exclusion --test process_restart]
+    validate_runner linux '1000'
+    assert error { validate_runner linux '0' }
+    assert error { validate_runner macos '1000' }
 }
 
 def "test workflows: INPUT lab is manual and hosted only" [] {

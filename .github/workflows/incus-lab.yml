@@ -8,6 +8,19 @@ permissions:
   contents: read
 
 jobs:
+  gateway-process-restart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Run unprivileged gateway lock and process restart tests
+        run: nu scripts/ci/gateway_restart.nu
+
   incus-lab:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
