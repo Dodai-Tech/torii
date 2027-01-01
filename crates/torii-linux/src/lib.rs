@@ -4,3 +4,4 @@ pub mod firewall;
 pub mod input_policy;
 pub mod inventory;
 pub mod lab_firewall;
+pub mod vlan_plan;
