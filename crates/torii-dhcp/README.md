@@ -9,3 +9,5 @@ The explicitly invoked experimental `torii-lan-dhcp` foreground binary validates
 Experimental WAN acquisition can explicitly opt into an interface-bound Linux link receiver; see [the WAN DHCP notes](../../docs/wan-dhcp.md) for its CAP_NET_RAW requirement, strict checksum policy and verification limits.
 
 The optional single-use in-process session handoff retains active leases without extending deadlines and is not persistent across process death or reboot. Its caller must ensure exclusive writers and a continuous clock; see `docs/dhcp.md`.
+
+`restart_quarantine::RestartQuarantine` provides an offline whole-pool rejection contract when prior lease state is unknown. It has no release or persistence and is **not wired into service startup**; see `docs/dhcp.md` for the write-before-ACK and clock blockers.

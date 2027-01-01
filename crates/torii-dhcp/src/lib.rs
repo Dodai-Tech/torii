@@ -16,5 +16,7 @@ pub mod wan_linux;
 /// WAN DHCP ingress admission and retry policy.
 pub mod wan_transport;
 
+/// Fail-closed contract for a DHCP restart with untrusted lease state.
+pub mod restart_quarantine;
 #[cfg(any(target_os = "linux", test))]
 mod wan_frame;
