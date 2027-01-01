@@ -32,3 +32,6 @@ pub mod wan_reconcile;
 
 /// Offline evidence comparison for scoped WAN resource ownership.
 pub mod wan_ownership;
+
+/// Offline admission for externally attested WAN record provenance.
+pub mod wan_record_admission;

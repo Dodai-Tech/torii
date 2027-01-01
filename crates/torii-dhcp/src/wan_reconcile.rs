@@ -100,7 +100,7 @@ pub trait Executor {
 }
 
 #[derive(Debug)]
-enum Record {
+pub(crate) enum Record {
     Withdraw,
     Lease {
         config: Configuration,
@@ -122,7 +122,7 @@ fn parse_ip(s: &str) -> io::Result<Ipv4Addr> {
     }
     Ok(ip)
 }
-fn parse_record(line: &str, protected: &[ProtectedSubnet]) -> io::Result<Record> {
+pub(crate) fn parse_record(line: &str, protected: &[ProtectedSubnet]) -> io::Result<Record> {
     if line.len() > MAX_RECORD || !line.is_ascii() || line.contains(['\n', '\r', '\0']) {
         return Err(invalid("invalid record framing"));
     }
