@@ -9,3 +9,5 @@ See the workspace README for current status and verification.
 The coordinator also offers opt-in file-journal confirmation and recovery; see [transaction limits](../../docs/transactions.md). This is not SQLx-backed state, a watchdog, or production apply.
 
 `uncertain` offers a bounded offline evidence classifier for uncertain submissions; it does not establish quiescence or change coordinator recovery. See [the contract](../../docs/uncertain-submission.md).
+
+`recovery_decision` turns a validated pending journal, its attempt, a classification and an optional verified restoration into a finding and a suggested step. It never executes, authorizes or records anything; see [the decision contract](../../docs/firewall-recovery-decision.md).
