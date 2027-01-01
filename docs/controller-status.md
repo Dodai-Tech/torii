@@ -119,9 +119,7 @@ infer a hard process-exit deadline from this mode. This is not a service-manager
 integration. Loopback scope still permits access from other local processes, and
 client certificates do not provide per-client authorization or revocation checking.
 
-The new Linux-only loopback subprocess test uses closed stdin, mTLS and SIGTERM
-with an in-flight partial request. It has been cross-compiled but has not yet run
-on Linux; actual signal delivery and drain in the hosted workflow remain unverified.
+[Hosted Linux run 53141765089](https://github.com/Dodai-Tech/torii/actions/runs/53141765089) passed the loopback subprocess test: closed stdin did not stop the service, mTLS remained available, and SIGTERM drained an in-flight partial request before exit. This is not a service-manager or hard shutdown-bound test.
 
 Localhost tests cover the binary with generated certificates and snapshot,
 mutual-TLS access, shutdown, capacity rejection, and worker timeout. The manually
