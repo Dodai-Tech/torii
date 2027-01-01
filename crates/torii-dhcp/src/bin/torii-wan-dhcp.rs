@@ -90,11 +90,20 @@ mod service {
         }
     }
 
+    fn checked_time(now: &mut impl FnMut() -> io::Result<u64>, last: &mut u64) -> io::Result<u64> {
+        let current = now()?;
+        if current < *last {
+            return Err(io::Error::other("clock regressed"));
+        }
+        *last = current;
+        Ok(current)
+    }
+
     fn drive(
         socket: &mut impl Transport,
         out: &mut impl Write,
         stop: &AtomicBool,
-        mut now: impl FnMut() -> u64,
+        mut now: impl FnMut() -> io::Result<u64>,
         mut xid: impl FnMut() -> io::Result<[u8; 4]>,
         mut wait: impl FnMut(Duration),
     ) -> io::Result<()> {
@@ -103,16 +112,12 @@ mod service {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let mut last_time = now();
+            let mut last_time = now()?;
             socket.start(last_time, xid()?)?;
             let mut last_tick = None;
             let mut restart_at = None;
             while !stop.load(Ordering::Acquire) {
-                let time = now();
-                if time < last_time {
-                    return Err(io::Error::other("clock regressed"));
-                }
-                last_time = time;
+                let mut time = checked_time(&mut now, &mut last_time)?;
                 if restart_at.is_some_and(|deadline| time >= deadline) {
                     socket.start(time, xid()?)?;
                     restart_at = None;
@@ -121,23 +126,26 @@ mod service {
                 if restart_at.is_none() {
                     if last_tick != Some(time) {
                         last_tick = Some(time);
-                        if let Some(event) = socket.tick(time, xid()?)?
-                            && handle(event, time, out)?
-                        {
+                        if let Some(event) = socket.tick(time, xid()?)? {
+                            time = checked_time(&mut now, &mut last_time)?;
+                            if handle(event, time, out)? {
+                                restart_at = Some(
+                                    time.checked_add(1)
+                                        .ok_or_else(|| io::Error::other("clock overflow"))?,
+                                );
+                            }
+                        }
+                    }
+                    if restart_at.is_none()
+                        && let Some(event) = socket.receive(time)?
+                    {
+                        time = checked_time(&mut now, &mut last_time)?;
+                        if handle(event, time, out)? {
                             restart_at = Some(
                                 time.checked_add(1)
                                     .ok_or_else(|| io::Error::other("clock overflow"))?,
                             );
                         }
-                    }
-                    if restart_at.is_none()
-                        && let Some(event) = socket.receive(time)?
-                        && handle(event, time, out)?
-                    {
-                        restart_at = Some(
-                            time.checked_add(1)
-                                .ok_or_else(|| io::Error::other("clock overflow"))?,
-                        );
                     }
                 }
                 wait(POLL_INTERVAL);
@@ -193,10 +201,16 @@ mod service {
     }
 
     #[cfg(target_os = "linux")]
+    fn boot_seconds() -> io::Result<u64> {
+        let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_BOOTTIME)
+            .map_err(io::Error::other)?;
+        u64::try_from(time.tv_sec()).map_err(io::Error::other)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn run() -> io::Result<()> {
         use std::io::Read;
         use std::sync::Arc;
-        use std::time::Instant;
         use torii_dhcp::wan_linux::WanSocket;
         let args: Vec<_> = std::env::args().skip(1).collect();
         if args.len() != 3 || args[2] != "--link-layer" {
@@ -224,14 +238,13 @@ mod service {
                 signal.store(true, Ordering::Release);
             })?;
         let mut socket = WanSocket::bind_with_linklayer(interface, mac)?;
-        let start = Instant::now();
         let stdout = io::stdout();
         let mut out = stdout.lock();
         drive(
             &mut socket,
             &mut out,
             &stop,
-            || start.elapsed().as_secs(),
+            boot_seconds,
             || {
                 let mut bytes = [0; 4];
                 for _ in 0..8 {
@@ -307,7 +320,7 @@ mod service {
                 &mut f,
                 &mut out,
                 &stop,
-                || time.get(),
+                || Ok(time.get()),
                 || Ok([1, 2, 3, 4]),
                 |d| {
                     assert_eq!(d.as_millis(), 10);
@@ -347,7 +360,7 @@ mod service {
                 &mut f,
                 &mut out,
                 &AtomicBool::new(true),
-                || 0,
+                || Ok(0),
                 || Ok([1; 4]),
                 |_| panic!("must not wait"),
             )?;
@@ -368,7 +381,7 @@ mod service {
                     &mut f,
                     &mut out,
                     &AtomicBool::new(false),
-                    || 0,
+                    || Ok(0),
                     || Ok([1; 4]),
                     |_| {}
                 )
@@ -389,7 +402,7 @@ mod service {
                     &AtomicBool::new(false),
                     || {
                         count.set(count.get() + 1);
-                        if count.get() == 1 { 2 } else { 1 }
+                        Ok(if count.get() == 1 { 2 } else { 1 })
                     },
                     || Ok([1; 4]),
                     |_| {}
@@ -403,6 +416,69 @@ mod service {
             );
             Ok(())
         }
+        #[test]
+        fn clock_failure_and_elapsed_receive_never_emit_stale_lease() -> io::Result<()> {
+            for times in [
+                vec![Err("clock unavailable")],
+                vec![Ok(0), Ok(0), Err("clock unavailable")],
+                vec![Ok(0), Ok(0), Ok(40)],
+                vec![Ok(1), Ok(1), Ok(0)],
+            ] {
+                let mut times = VecDeque::from(times);
+                let mut f = Fake {
+                    events: VecDeque::from([Event::Lease(lease())]),
+                    ..Fake::default()
+                };
+                let mut out = Vec::new();
+                assert!(
+                    drive(
+                        &mut f,
+                        &mut out,
+                        &AtomicBool::new(false),
+                        || times
+                            .pop_front()
+                            .expect("bounded clock samples")
+                            .map_err(io::Error::other),
+                        || Ok([1; 4]),
+                        |_| panic!("must stop before waiting"),
+                    )
+                    .is_err()
+                );
+                assert_eq!(out, b"withdraw reason=startup\nwithdraw reason=error\n");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn elapsed_receive_reduces_the_reported_lease_duration() -> io::Result<()> {
+            let mut f = Fake {
+                events: VecDeque::from([Event::Lease(lease())]),
+                ..Fake::default()
+            };
+            let mut out = Vec::new();
+            let stop = AtomicBool::new(false);
+            let mut times = VecDeque::from([0, 0, 7]);
+            drive(
+                &mut f,
+                &mut out,
+                &stop,
+                || Ok(times.pop_front().expect("bounded clock samples")),
+                || Ok([1; 4]),
+                |_| stop.store(true, Ordering::Release),
+            )?;
+            let output = String::from_utf8(out).map_err(io::Error::other)?;
+            assert!(output.contains("renew_in=13 rebind_in=23 expires_in=33\n"));
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_boot_clock_is_available_and_nondecreasing() -> io::Result<()> {
+            let first = super::boot_seconds()?;
+            assert!(super::boot_seconds()? >= first);
+            Ok(())
+        }
+
         #[test]
         fn settings_reject_path_and_non_unicast_identity() {
             assert!(parse_interface("eth0").is_ok());
