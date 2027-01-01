@@ -160,7 +160,7 @@ fn supervise_persistent(
         .stdin(Stdio::null())
         .output()?;
     if mismatch.status.success()
-        || !String::from_utf8_lossy(&mismatch.stderr).contains("InvalidCheckpoint")
+        || !String::from_utf8_lossy(&mismatch.stderr).contains("ConfigurationMismatch")
     {
         return Err(io::Error::other(format!(
             "mismatched reopen did not fail before bind: {}",
