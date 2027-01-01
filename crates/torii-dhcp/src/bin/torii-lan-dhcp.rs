@@ -61,7 +61,8 @@ fn checkpoint_error(error: std::io::Error) -> std::io::Error {
     )
 }
 
-#[cfg(any(target_os = "linux", test))]
+// Fenced sessions are Unix-only; portable CLI tests live in checkpoint_guidance.rs.
+#[cfg(any(target_os = "linux", all(unix, test)))]
 mod linux {
     #[cfg(target_os = "linux")]
     use std::io::Write;
