@@ -20,7 +20,13 @@ def await-marker [file: string, marker: string, message: string] {
 }
 
 # Each invocation of run-lab creates and tears down its own namespaces.
-export def phase_sequence [] { [replay live] }
+export def phase_sequence [] { [replay live source] }
+
+# tcpdump's first fixed-port datagram must have the observed fixture source.
+# This is a fixed lab predicate, not a general packet parser.
+export def has_fixture_broadcast_source [capture: string] {
+    $capture | lines | any {|line| $line | str contains '203.0.113.5.68 > 255.255.255.255.67:' }
+}
 
 # Match all fixed network settings, not merely the presence of a lease record.
 export def matching-lease-count [log: string] {
@@ -49,7 +55,8 @@ def await-leases [file: string, count: int, iterations: int] {
     error make {msg: $"foreground WAN service did not emit ($count) matching leases"}
 }
 
-def run-lab [fixture: string, live: bool] {
+def run-lab [fixture: string, phase: string] {
+    require ($phase in (phase_sequence)) 'unknown WAN lab phase'
     let id = (random uuid | str substring 0..7 | str replace --all '-' '')
     let server = $"tw($id)s"
     let client = $"tw($id)c"
@@ -100,7 +107,25 @@ def run-lab [fixture: string, live: bool] {
             ^ip netns exec $server dnsmasq --no-daemon --user=root --group=root --conf-file=/dev/null --port=0 --no-resolv --no-hosts --bind-interfaces --interface=eth0 --dhcp-range=198.18.0.20,198.18.0.20,255.255.255.0,2m --dhcp-option=3,198.18.0.1 --dhcp-option=6,198.18.0.53 $"--dhcp-leasefile=($leases)" --log-dhcp --log-facility=- out+err> $server_log
         }))
         await-marker $server_log 'started' 'dnsmasq did not start'
-        if $live {
+        if $phase == 'source' {
+            # Own this address only in the new disposable client namespace. Do
+            # not alter the route or remove it to influence source selection.
+            checked [ip -n $client addr add 203.0.113.5/32 dev lo] | ignore
+            $jobs = ($jobs | append (job spawn {
+                ^ip netns exec $client tcpdump -l -n -i eth0 -c 1 'udp and src port 68 and dst port 67' out+err> $live_capture
+            }))
+            await-marker $live_capture 'listening on eth0' 'source tcpdump did not start'
+            $jobs = ($jobs | append (job spawn {
+                ^ip netns exec $client $fixture --disposable-ci-supervise $stop out+err> $foreground_log
+            }))
+            await-marker $foreground_log 'withdraw reason=startup' 'source producer did not start'
+            await-marker $live_capture '255.255.255.255.67:' 'source capture did not see a DHCP datagram'
+            require (has_fixture_broadcast_source (open --raw $live_capture)) 'unexpected pre-address DHCP source; inspect capture'
+            require ((checked [ip -n $client -4 -o addr show dev lo] | str contains '203.0.113.5/32') and ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '')) 'source fixture address changed'
+            '' | save $stop
+            await-marker $foreground_log 'wan_lab_foreground_shutdown=passed' 'source producer did not shut down'
+            print 'wan_lab_preaddress_unrelated_source=passed'
+        } else if $phase == 'live' {
             # This phase gets its own dnsmasq, veth, route and client namespace;
             # no earlier address or route add/delete can affect its kernel state.
             $jobs = ($jobs | append (job spawn {
@@ -192,6 +217,8 @@ def run-lab [fixture: string, live: bool] {
             for command in [
                 [ip -n $client -4 route show table all]
                 [ip -n $client -4 route get 198.18.0.1]
+                [ip -n $client -4 route get 255.255.255.255 oif eth0]
+                [ip -n $client -4 -o address show]
                 [ip netns exec $client cat /proc/sys/net/ipv4/conf/all/rp_filter]
                 [ip netns exec $client cat /proc/sys/net/ipv4/conf/eth0/rp_filter]
             ] {
@@ -218,7 +245,7 @@ def run-lab [fixture: string, live: bool] {
     if $rm_error != '' { $failures = ($failures | append $rm_error) }
     if ($failures | is-not-empty) { error make {msg: $"cleanup failed: ($failures | str join '; '); lab error: ($result.error)"} }
     if not $result.ok { error make {msg: $result.error} }
-    print (if $live { 'wan_lab_live_phase=passed' } else { 'wan_lab_replay_phase=passed' })
+    print $'wan_lab_($phase)_phase=passed'
 }
 
 def main [--inside, --fixture: string] {
@@ -228,7 +255,7 @@ def main [--inside, --fixture: string] {
     if $inside {
         require ((^id -u | str trim) == '0') 'requires root inside disposable VM'
         require ($fixture != null) 'requires prebuilt fixture binary'
-        for phase in (phase_sequence) { run-lab $fixture ($phase == 'live') }
+        for phase in (phase_sequence) { run-lab $fixture $phase }
         print 'wan_lab=passed'
     } else {
         ^cargo build --locked -p torii-dhcp --example wan_namespace_lab --example wan_reconcile_lab --bin torii-wan-dhcp
