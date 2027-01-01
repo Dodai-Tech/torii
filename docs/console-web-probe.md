@@ -1,0 +1,21 @@
+# Fusuma web-host qualification probe
+
+This is evidence from a disposable, **fixture-only** investigation, not a Torii web implementation or a release approval. The existing Console and headless manifests were not changed. The fixture contained no gateway data, credentials, networking, or writes. No auth or mTLS workaround is proposed.
+
+## Registry and dependency evidence
+
+On 2027-01-01, `cargo info fusuma@0.3.1`, `cargo info fusuma-platform-web@0.3.1`, `cargo info fusuma@0.4.0`, and `cargo info fusuma-platform-web@0.4.0` returned published crates.io packages. Both versions of both crates declare `rust-version = "1.90"`; 0.4.0 was reported as the latest. This verifies publication and declared MSRV, **not** successful compilation or Console API compatibility. The existing desktop prototype remains pinned to 0.3.1; this probe does not upgrade it.
+
+The published web-host 0.3.1 README describes a `wasm32-unknown-unknown` host started with `fusuma_platform_web::start`, a page `<canvas id="fusuma" tabindex="0">`, and `wasm-bindgen --target web`. It describes a CPU renderer with optional WebGPU and a page-lifetime singleton, but says screen-reader behavior has not been tested with a real reader. These are upstream descriptions, not observed Torii behavior. See [the published host documentation](https://docs.rs/crate/fusuma-platform-web/0.3.1) and the [Torii platform plan](console-platforms.md).
+
+Two separate temporary fixture manifests pinned matching `fusuma` and `fusuma-platform-web` versions (`=0.3.1` and `=0.4.0`, respectively) and `wasm-bindgen = "=0.2.130"`. Each used edition 2024, `rust-version = "1.90"`, and a tiny Fusuma `Program` labelled offline with no Torii dependencies. `cargo +1.90.0 generate-lockfile` completed for each; this establishes dependency resolution only. `cargo +1.90.0 tree --locked --target wasm32-unknown-unknown -i ttf-parser` showed `ttf-parser 0.25.1` under `fusuma-fonts`' build dependencies for **both** resolutions. `cargo deny check advisories` with the unsuppressed default policy failed both locks on [RUSTSEC-2026-0192](https://rustsec.org/advisories/RUSTSEC-2026-0192), reporting the parser unmaintained and no safe upgrade. The existing desktop prototype has its own explicit exception; this probe did not copy or approve it. Build-only placement does not eliminate the need for release review. Other dependency policies and licenses were not qualified.
+
+## Build and runtime limits
+
+`cargo +1.90.0 check --locked --target wasm32-unknown-unknown` on the 0.4.0 fixture failed with `E0463: can't find crate for core`: that target is not installed for the local 1.90 toolchain. The stable toolchain had the target installed, but testing it would not prove the project's 1.90 MSRV, and the unsuppressed advisory gate had already failed. No toolchain or target was installed to the shared host. Local `wasm-bindgen --version` reported `0.2.130`, matching the fixture's direct pin; no generated bindings or wasm artifact were produced.
+
+Accordingly, **there is no successful locked wasm build or actual browser/canvas test** here. Runtime behavior, API compatibility, interaction, responsive layout, focus, assistive technology, WebGPU, offline operation, and whether a shared Torii view compiles on wasm remain unverified. A compiled artifact alone would not prove those properties. The temporary fixtures and their locks were removed; a future re-resolution may choose different transitive versions, so repeat the complete audit on the exact candidate lock.
+
+## Next gate
+
+First obtain an independently reviewed resolution of the advisory for the exact frontend dependency graph; do not silently broaden the desktop exception or weaken the root policy. In an isolated environment with the 1.90 wasm target and matching explicitly pinned `wasm-bindgen` CLI, build a locked offline fixture and inspect its target dependency graph for desktop/native networking and TLS. Only then serve disposable static assets locally and examine the actual Fusuma canvas, keyboard/focus, small and large layouts, and screen-reader behavior. Browser authentication and authorization remain a separate unsolved backend design: this probe grants no permission to expose the loopback mTLS service or route around it.
