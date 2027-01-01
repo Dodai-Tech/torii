@@ -1,12 +1,79 @@
 //! Fixed hosted-fixture executor; never use as a general network executor.
+#[cfg(any(target_os = "linux", test))]
+use std::io::{self, BufRead};
+
+#[cfg(any(target_os = "linux", test))]
+// Bound the bytes before UTF-8 conversion and never accept a partial final line.
+fn read_record(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::Error::other("truncated producer record"))
+            };
+        }
+        let end = buf.iter().position(|byte| *byte == b'\n');
+        let count = end.map_or(buf.len(), |index| index + 1);
+        if line.len() + count > 1025 {
+            return Err(io::Error::other("producer record too large"));
+        }
+        line.extend_from_slice(&buf[..count]);
+        reader.consume(count);
+        if end.is_some() {
+            line.pop();
+            return String::from_utf8(line).map(Some).map_err(io::Error::other);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_record;
+    use std::io::{BufReader, Cursor};
+
+    #[test]
+    fn bounded_records_reject_oversize_and_partial_lines() {
+        let mut input = BufReader::new(Cursor::new(b"first\nsecond\n"));
+        assert_eq!(
+            read_record(&mut input).ok().flatten().as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            read_record(&mut input).ok().flatten().as_deref(),
+            Some("second")
+        );
+        assert!(read_record(&mut input).is_ok_and(|v| v.is_none()));
+        assert!(read_record(&mut BufReader::new(Cursor::new(vec![b'x'; 1025]))).is_err());
+        assert!(read_record(&mut BufReader::new(Cursor::new(b"partial"))).is_err());
+        assert!(read_record(&mut BufReader::new(Cursor::new([0xff, b'\n']))).is_err());
+        let mut max = vec![b'x'; 1024];
+        max.push(b'\n');
+        assert_eq!(
+            read_record(&mut BufReader::new(Cursor::new(max)))
+                .ok()
+                .flatten()
+                .map(|s| s.len()),
+            Some(1024)
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::read_record;
     use std::{
         cell::RefCell,
-        io::{self, Read},
+        io::{self, BufReader, Read, Write},
         net::Ipv4Addr,
-        process::Command,
+        os::unix::process::ExitStatusExt,
+        path::Path,
+        process::{Child, Command, Stdio},
         rc::Rc,
+        sync::mpsc::{self, Receiver, TrySendError},
+        time::Duration,
     };
     use torii_dhcp::wan_reconcile::{Configuration, Executor, Reconciler, Scope};
 
@@ -113,6 +180,166 @@ mod linux {
             Ok(())
         }
     }
+    // Linux uptime's first field includes suspended time (CLOCK_BOOTTIME).
+    fn boot_seconds() -> io::Result<u64> {
+        let uptime = std::fs::read_to_string("/proc/uptime")?;
+        let whole = uptime
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.split('.').next());
+        whole
+            .ok_or_else(|| io::Error::other("missing boot clock"))?
+            .parse()
+            .map_err(io::Error::other)
+    }
+
+    enum Message {
+        Line(u64, String),
+        Eof,
+        Invalid,
+    }
+
+    fn read_producer(input: impl Read + Send + 'static) -> Receiver<Message> {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(input);
+            loop {
+                let message = match read_record(&mut reader) {
+                    Ok(Some(line)) => match boot_seconds() {
+                        Ok(now) => Message::Line(now, line),
+                        Err(_) => Message::Invalid,
+                    },
+                    Ok(None) => Message::Eof,
+                    Err(_) => Message::Invalid,
+                };
+                let done = !matches!(message, Message::Line(..));
+                match sender.try_send(message) {
+                    Ok(()) if !done => (),
+                    Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                        break;
+                    }
+                }
+            }
+        });
+        receiver
+    }
+
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Only the compiled-in binary and fixed lab arguments may be launched.
+    // The local reader detects gross queue delays, but the fixture cannot prove
+    // a hard producer-to-reader scheduling bound under arbitrary host stalls.
+    fn live_producer(index: u32) -> io::Result<()> {
+        let binary = std::env::current_exe()?
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| io::Error::other("missing target directory"))?
+            .join("torii-wan-dhcp");
+        let mut child = KillOnDrop(
+            Command::new(binary)
+                .args(["eth0", "02:54:00:12:34:56", "--link-layer"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?,
+        );
+        let output = child
+            .0
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout"))?;
+        let receiver = read_producer(output);
+        let dns = Rc::new(RefCell::new(Vec::new()));
+        let executor = FixedExecutor {
+            index,
+            address_added: false,
+            route_added: false,
+            dns: dns.clone(),
+        };
+        let start = boot_seconds()?;
+        let mut reconciler = Reconciler::new(
+            executor,
+            Scope {
+                interface_index: index,
+                route_table: 100,
+                dns_slot: "fixture".into(),
+            },
+            vec![],
+            start,
+            5,
+            5,
+            30,
+        )?;
+        let result = (|| -> io::Result<()> {
+            let mut startup = false;
+            loop {
+                let now = boot_seconds()?;
+                let alive = child.0.try_wait()?.is_none();
+                reconciler.tick(now, alive)?;
+                if now.saturating_sub(start) > 25 {
+                    return Err(io::Error::other("live producer acquisition timed out"));
+                }
+                match receiver.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Message::Line(read_at, line)) => {
+                        let now = boot_seconds()?;
+                        if now.saturating_sub(read_at) > 2 || child.0.try_wait()?.is_some() {
+                            return Err(io::Error::other("late record or dead producer"));
+                        }
+                        if line == "withdraw reason=startup" && !startup {
+                            reconciler.record(now, true, &line)?;
+                            startup = true;
+                        } else if startup && line.starts_with("lease ") {
+                            reconciler.record(now, true, &line)?;
+                            break;
+                        } else {
+                            return Err(io::Error::other("unexpected producer record"));
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    _ => return Err(io::Error::other("producer stream ended or overflowed")),
+                }
+            }
+            state(true)?;
+            if *dns.borrow() != [Ipv4Addr::new(198, 18, 0, 53)] {
+                return Err(io::Error::other("live DNS slot mismatch"));
+            }
+            println!("wan_reconcile_live_apply=passed");
+            io::stdout().flush()?;
+            // SIGKILL prevents the producer's orderly shutdown record. Reap it
+            // before treating liveness as false; stdin remains open throughout.
+            child.0.kill()?;
+            if child.0.wait()?.signal() != Some(nix::libc::SIGKILL) {
+                return Err(io::Error::other("producer was not killed"));
+            }
+            if reconciler.tick(boot_seconds()?, false).is_ok() {
+                return Err(io::Error::other("producer loss was not fenced"));
+            }
+            state(false)?;
+            if !dns.borrow().is_empty() {
+                return Err(io::Error::other("DNS slot not cleared on producer death"));
+            }
+            match receiver.recv_timeout(Duration::from_secs(3)) {
+                Ok(Message::Eof) => (),
+                _ => return Err(io::Error::other("unexpected record after producer death")),
+            }
+            println!("wan_reconcile_live_sigkill_withdrawal=passed");
+            Ok(())
+        })();
+        // Explicit cleanup even on an earlier fixture error; Drop is not enough.
+        match (result, reconciler.shutdown()) {
+            (Err(error), Err(cleanup)) => Err(io::Error::other(format!(
+                "live fixture failed: {error}; cleanup failed: {cleanup}"
+            ))),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
     pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         if std::env::args().skip(1).collect::<Vec<_>>() != ["--disposable-ci-vm"]
             || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -194,6 +421,7 @@ mod linux {
             return Err(io::Error::other("DNS slot not cleared on withdrawal").into());
         }
         println!("wan_reconcile_eof_withdrawal=passed");
+        live_producer(index)?;
         Ok(())
     }
 }
