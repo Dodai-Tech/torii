@@ -11,3 +11,5 @@ A separate bounded read-only known-operation inspection reports typed status wit
 `dns_adoption` builds a separately approved offline LAN DNS intent with an explicit proxy fallback. It does not install apps, start a proxy, or change DHCP. See `docs/lan-dns-adoption.md`.
 
 `dns_proxy_policy` models bounded, single-flight proxy fallback decisions without sockets or DNS parsing; see `docs/lan-dns-adoption.md` for correlation and privacy limits.
+
+The opt-in `dns_loopback_lab` example checks a fixed synthetic UDP exchange on ephemeral loopback sockets only; it is not a DNS proxy. See `docs/lan-dns-adoption.md`.
