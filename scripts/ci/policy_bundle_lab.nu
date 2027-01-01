@@ -274,6 +274,70 @@ def run-lab [bundle: string, fixture: string, coordinator: string] {
         send-marker $coord baseline-ack
         wait-marker $coord complete
         print 'bundle_coordinator_deadline_restore=passed'
+
+        # Fresh private journal: baseline and candidate snapshots were derived
+        # from this very topology and independently verified above. Only this
+        # parent can issue nft; the coordinator requests compiled policies.
+        for name in [gateway input ipv6] {
+            cp ($dir | path join $"baseline-($name)") ($dir | path join $"saved-($name)")
+        }
+        let durable = ($dir | path join durable)
+        mkdir $durable
+        $jobs = ($jobs | append (job spawn {
+            let r = (do { ^$coordinator $durable confirm } | complete)
+            $r.stderr | save --force --raw ($durable | path join confirm-log)
+            if $r.exit_code == 0 { send-marker $durable confirm-process-exited }
+        }))
+        wait-marker $durable candidate-request
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir baseline observed
+        let staged = (checked [$bundle candidate $dir])
+        let applied = (do { $staged | ^ip netns exec $n.gateway nft -f - } | complete)
+        require ($applied.exit_code == 0) $"durable candidate apply failed: ($applied.stderr)"
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir candidate-expected observed
+        require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'durable candidate changed unrelated table'
+        send-marker $durable candidate-ack
+        wait-marker $durable candidate-ready
+        tcp-probe $n.allowed $fixture tcp-lan false
+        tcp-probe $n.other $fixture tcp-lan true
+        send-marker $durable confirm
+        wait-marker $durable confirmed
+        # This marker is emitted only after the actual coordinator subprocess
+        # exits successfully and is reaped by the job, not merely after a reply.
+        wait-marker $durable confirm-process-exited
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir candidate-expected observed
+        require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'confirmation changed unrelated table'
+        print 'bundle_coordinator_durable_confirmed=passed'
+
+        for name in [gateway input ipv6] {
+            cp ($dir | path join $"candidate-expected-($name)") ($dir | path join $"saved-($name)")
+        }
+        $jobs = ($jobs | append (job spawn {
+            let r = (do { ^$coordinator $durable recover } | complete)
+            $r.stderr | save --force --raw ($durable | path join recovery-log)
+            if $r.exit_code == 0 { send-marker $durable recovery-process-exited }
+        }))
+        wait-marker $durable recovery-candidate-request
+        require (not ($durable | path join recovery-baseline-request | path exists)) 'recovery requested baseline instead of confirmed candidate'
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir candidate-expected observed
+        let recovered = (checked [$bundle candidate $dir])
+        let applied = (do { $recovered | ^ip netns exec $n.gateway nft -f - } | complete)
+        require ($applied.exit_code == 0) $"confirmed recovery apply failed: ($applied.stderr)"
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir candidate-expected observed
+        require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'confirmed recovery changed unrelated table'
+        tcp-probe $n.allowed $fixture tcp-lan false
+        tcp-probe $n.other $fixture tcp-lan true
+        ping-probe $n.allowed 198.18.0.2 '-4' true
+        ping-probe $n.allowed 2001:db8:1::1 '-6' false
+        send-marker $durable recovery-candidate-ack
+        wait-marker $durable recovery-complete
+        wait-marker $durable recovery-process-exited
+        require (not ($durable | path join recovery-baseline-request | path exists)) 'recovery requested baseline unexpectedly'
+        print 'bundle_coordinator_confirmed_restart=passed'
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok and ($log | path exists) { print -e (open --raw $log) }

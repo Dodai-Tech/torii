@@ -49,14 +49,23 @@ struct Broker {
     dir: PathBuf,
     baseline: String,
     candidate: String,
+    recovery: bool,
 }
 impl Executor for Broker {
     fn apply(&mut self, config: &torii::Config) -> io::Result<()> {
         let rendered = torii::firewall::render(config).map_err(io::Error::other)?;
         let (request, ack) = if rendered == self.candidate {
-            ("candidate-request", "candidate-ack")
+            if self.recovery {
+                ("recovery-candidate-request", "recovery-candidate-ack")
+            } else {
+                ("candidate-request", "candidate-ack")
+            }
         } else if rendered == self.baseline {
-            ("baseline-request", "baseline-ack")
+            if self.recovery {
+                ("recovery-baseline-request", "recovery-baseline-ack")
+            } else {
+                ("baseline-request", "baseline-ack")
+            }
         } else {
             return Err(io::Error::other("unexpected fixture config"));
         };
@@ -64,7 +73,7 @@ impl Executor for Broker {
         await_marker(&self.dir, ack)
     }
 }
-fn run(dir: &Path) -> io::Result<()> {
+fn run(dir: &Path, mode: &str) -> io::Result<()> {
     let baseline = torii::parse_config(BASELINE).map_err(io::Error::other)?;
     let candidate_text = BASELINE.replace("192.168.10.1", "192.168.11.1");
     let candidate = torii::parse_config(&candidate_text).map_err(io::Error::other)?;
@@ -73,9 +82,21 @@ fn run(dir: &Path) -> io::Result<()> {
         dir: dir.to_owned(),
         baseline: torii::firewall::render(&baseline).map_err(io::Error::other)?,
         candidate: torii::firewall::render(&candidate).map_err(io::Error::other)?,
+        recovery: mode == "recover",
     };
     if executor.baseline == executor.candidate {
         return Err(io::Error::other("fixture policies identical"));
+    }
+    if mode == "recover" {
+        let coordinator = Coordinator::recover_durable(
+            dir.join("coordinator-journal"),
+            executor,
+            FixtureClock(clock),
+        )?;
+        if coordinator.phase() != Phase::Idle {
+            return Err(io::Error::other("confirmed recovery not idle"));
+        }
+        return marker(dir, "recovery-complete");
     }
     let mut coordinator = Coordinator::initialize(
         dir.join("coordinator-journal"),
@@ -89,6 +110,12 @@ fn run(dir: &Path) -> io::Result<()> {
         return Err(io::Error::other("candidate not awaiting confirmation"));
     }
     marker(dir, "candidate-ready")?;
+    if mode == "confirm" {
+        await_marker(dir, "confirm")?;
+        coordinator.confirm_durable(2)?;
+        marker(dir, "confirmed")?;
+        return Ok(());
+    }
     await_marker(dir, "expire")?;
     clock.set(10);
     coordinator.tick()?;
@@ -102,10 +129,19 @@ fn main() -> io::Result<()> {
     let dir = args
         .next()
         .ok_or_else(|| io::Error::other("fixture directory required"))?;
-    if args.next().is_some() {
+    let mode = args.next().unwrap_or_else(|| "deadline".into());
+    if args.next().is_some()
+        || !["deadline", "confirm", "recover"]
+            .iter()
+            .any(|m| mode == *m)
+    {
         return Err(io::Error::other("unexpected argument"));
     }
-    run(Path::new(&dir))
+    run(
+        Path::new(&dir),
+        mode.to_str()
+            .ok_or_else(|| io::Error::other("invalid mode"))?,
+    )
 }
 
 #[cfg(test)]
@@ -117,7 +153,7 @@ mod tests {
             std::env::temp_dir().join(format!("torii-bundle-coordinator-{}", std::process::id()));
         std::fs::create_dir(&dir)?;
         let worker_dir = dir.clone();
-        let worker = std::thread::spawn(move || run(&worker_dir));
+        let worker = std::thread::spawn(move || run(&worker_dir, "deadline"));
         await_marker(&dir, "candidate-request")?;
         assert!(dir.join("coordinator-journal").is_file());
         assert!(!dir.join("candidate-ready").exists());
@@ -131,6 +167,32 @@ mod tests {
             .join()
             .map_err(|_| io::Error::other("worker panicked"))??;
         await_marker(&dir, "complete")?;
+        std::fs::remove_dir_all(dir)
+    }
+    #[test]
+    fn confirmed_reopen_requests_candidate_not_old_baseline() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("torii-bundle-confirm-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let worker_dir = dir.clone();
+        let worker = std::thread::spawn(move || run(&worker_dir, "confirm"));
+        await_marker(&dir, "candidate-request")?;
+        marker(&dir, "candidate-ack")?;
+        await_marker(&dir, "candidate-ready")?;
+        marker(&dir, "confirm")?;
+        worker
+            .join()
+            .map_err(|_| io::Error::other("worker panicked"))??;
+        await_marker(&dir, "confirmed")?;
+        let recovery_dir = dir.clone();
+        let recovery = std::thread::spawn(move || run(&recovery_dir, "recover"));
+        await_marker(&dir, "recovery-candidate-request")?;
+        assert!(!dir.join("recovery-baseline-request").exists());
+        assert!(!dir.join("recovery-complete").exists());
+        marker(&dir, "recovery-candidate-ack")?;
+        recovery
+            .join()
+            .map_err(|_| io::Error::other("recovery panicked"))??;
+        await_marker(&dir, "recovery-complete")?;
         std::fs::remove_dir_all(dir)
     }
 }
