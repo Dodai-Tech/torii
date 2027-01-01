@@ -5,3 +5,5 @@ Declarative app catalog and offline Incus container lifecycle plans. No containe
 See the workspace README for current status and verification.
 
 The injected Incus lifecycle boundary can inspect and request conditional start/stop for an explicitly approved existing catalog app, but has no concrete lifecycle transport, provisioning, DNS adoption or host verification. A separate bounded local Unix-socket inspector provides informational reads only. A conservative audit compares reported settings against an offline plan, but both keep effective isolation unsupported and cannot authorize lifecycle actions. See `docs/incus.md` for required adapter guarantees and limitations.
+
+`dns_adoption` builds a separately approved offline LAN DNS intent with an explicit proxy fallback. It does not install apps, start a proxy, or change DHCP. See `docs/lan-dns-adoption.md`.

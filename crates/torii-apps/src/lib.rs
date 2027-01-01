@@ -1,3 +1,5 @@
 //! Declarative app catalog and offline Incus lifecycle plans and an injected lifecycle boundary.
 pub mod apps;
 pub mod incus;
+
+pub mod dns_adoption;
