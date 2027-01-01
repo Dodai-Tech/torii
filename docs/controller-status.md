@@ -86,6 +86,6 @@ mutual-TLS access, shutdown, capacity rejection, and worker timeout. The manuall
 dispatched, unprivileged [controller Linux workflow](../.github/workflows/controller-linux.yml)
 runs all controller targets' tests on GitHub-hosted Ubuntu using locked Rust 1.90.0,
 and cross-builds the opt-in binary for x86-64 and ARM64 Linux musl. This workflow
-has not yet been run; cross-builds are not runtime or hardware verification and
+passed in [hosted run 53065805448](https://github.com/Dodai-Tech/torii/actions/runs/53065805448). The Ubuntu localhost suite ran; musl cross-builds are not runtime or hardware verification and
 it does not change the release binary set. Tests do not verify WAN use, independent
 clients, production secrets, service-manager integration, or a changing status source.
