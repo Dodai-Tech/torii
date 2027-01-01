@@ -2,16 +2,17 @@
 
 An experimental **read-only native desktop window**, built entirely with published Fusuma 0.3.1 and its desktop host. It remains a separate Cargo workspace: the headless gateway does not depend on Fusuma.
 
-The Gateway status page starts at **missing**, with no gateway connection. Its selectable observation, missing, stale and error examples are all **simulated**. The observation example uses Torii's generated `GatewayStatus` message type; no real Protobuf file is read or decoded and no controller connection is made. The page shows an inventory example, not applied policy, reachability, installed apps or router health. The actual catalog page uses Torii's embedded Apps catalog; catalog presence does not mean installation or port exposure. No install, DNS, provisioning, or host-management actions exist.
+By default the Gateway status page starts at **missing**, with no gateway connection. Its selectable observation, missing, stale and error examples are all **simulated**. The observation example uses Torii's generated `GatewayStatus` message type. The page shows an inventory example, not applied policy, reachability, installed apps or router health. The actual catalog page uses Torii's embedded Apps catalog; catalog presence does not mean installation or port exposure. No install, DNS, provisioning, or host-management actions exist.
 
 From the repository root:
 
 ```text
 cargo run --locked --manifest-path experiments/torii-console/Cargo.toml
+cargo run --locked --manifest-path experiments/torii-console/Cargo.toml -- --snapshot /absolute/trusted/status.pb --max-age-secs 30
 cargo test --locked --manifest-path experiments/torii-console/Cargo.toml
 cargo deny --manifest-path experiments/torii-console/Cargo.toml --config experiments/torii-console/deny.toml check
 ```
 
 This directory has its own lockfile. Torii's headless `just check-all`, CI and release build do not test or ship it. The standalone manifest depends on the local Torii library and Rust 1.90. Linux needs the normal Fusuma desktop build dependencies and a graphical display server; package requirements and cross-platform desktop behavior have not been verified here.
 
-A real source needs a separately reviewed bounded decoder, freshness and provenance checks, a nonblocking refresh boundary, and secure access to the snapshot or mTLS endpoint. Neither fixture labels nor the interface-name escaping here establish those properties. The native process stayed running in a brief macOS smoke test, but no screenshot was inspected: rendering, responsive layout, focus, contrast and accessibility have not been visually verified. `cargo deny` uses a prototype-specific policy with a `ttf-parser` unmaintained build-dependency exception (RUSTSEC-2026-0192); review that exception before release.
+The optional local snapshot mode reads a Protobuf file once, **before** the event loop, from a trusted absolute path. It applies the controller file source’s 65,536-byte, regular-file, stable metadata and timestamp rules; max age is explicit and must be 1–86,400 seconds. Missing, stale, future-dated, malformed, oversized or unavailable data is withheld. The window labels successful data historical, and warns it may now be stale; restart to read again. It never polls, checks gateway reachability, or connects to an mTLS endpoint. The path, its directories and the atomic-rename producer must be trusted; metadata checks do not protect against a hostile writer, prove authenticity or establish clock correctness. Filesystem reads can block before the window opens. This does not solve secure separate-UID snapshot access. The native process stayed running in a brief macOS smoke test, but no screenshot was inspected: rendering, responsive layout, focus, contrast and accessibility have not been visually verified. `cargo deny` uses a prototype-specific policy with a `ttf-parser` unmaintained build-dependency exception (RUSTSEC-2026-0192); review that exception before release.

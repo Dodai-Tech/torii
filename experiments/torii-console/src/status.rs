@@ -42,6 +42,20 @@ fn escaped(bytes: &[u8]) -> String {
         .collect()
 }
 
+// A short escaped label fits Fusuma 0.3.1's fixed-size text nodes.
+fn short(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for byte in bytes {
+        let escape: String = std::ascii::escape_default(*byte).map(char::from).collect();
+        if out.len() + escape.len() > 28 {
+            out.push_str("...");
+            break;
+        }
+        out.push_str(&escape);
+    }
+    out
+}
+
 fn interface_state(value: i32) -> &'static str {
     match InterfaceState::try_from(value) {
         Ok(InterfaceState::Up) => "up",
@@ -58,7 +72,7 @@ pub(crate) fn view(example: Example) -> Ui<Message> {
     let mut content = vec![
         Ui::text("Gateway status"),
         Ui::caption("SIMULATED EXAMPLES ONLY — no gateway or snapshot connection"),
-        Ui::caption("An observation is not applied policy, reachability, or router health."),
+        Ui::caption("Observation is not policy, reachability or health."),
     ];
     match example {
         Example::Missing => content.push(Ui::text("Example: missing — no observation available.")),
@@ -103,6 +117,67 @@ pub(crate) fn view(example: Example) -> Ui<Message> {
     Ui::column(content).gap(8)
 }
 
+/// Render only a point-in-time local file, not live controller state.
+pub(crate) fn local_view(result: &Result<GatewayStatus, crate::snapshot::Failure>) -> Ui<Message> {
+    use crate::snapshot::Failure;
+    let mut content = vec![
+        Ui::text("Gateway status — local snapshot"),
+        Ui::caption("LOCAL FILE · historical observation, not live."),
+        Ui::caption("May now be stale. Restart Console to reread."),
+        Ui::caption("Observation is not policy, reachability or health."),
+    ];
+    match result {
+        Err(Failure::Missing) => {
+            content.push(Ui::text("Local snapshot missing; no observation shown."))
+        }
+        Err(Failure::Stale) => content.push(Ui::text(
+            "Local snapshot was stale at startup; observation withheld.",
+        )),
+        Err(Failure::Invalid) => {
+            content.push(Ui::text("Invalid snapshot or clock; observation withheld."))
+        }
+        Err(Failure::Unavailable) => content.push(Ui::text(
+            "Local snapshot unavailable; observation withheld.",
+        )),
+        Ok(status) => {
+            let id = status.gateway_id.as_bytes();
+            content.push(Ui::text(format!("Historical gateway ID: {}", short(id))));
+            content.push(Ui::caption(format!(
+                "Observation time (Unix ms): {}",
+                status
+                    .observed_at_unix_ms
+                    .map_or_else(|| "unknown".into(), |v| v.to_string())
+            )));
+            if status.inventory_availability == InventoryAvailability::Available as i32 {
+                content.push(Ui::text("Inventory at observation: available"));
+                for interface in status.interfaces.iter().take(16) {
+                    let name = &interface.name;
+                    content.push(Ui::text(format!(
+                        "{} — kernel: {}",
+                        short(name),
+                        interface_state(interface.state)
+                    )));
+                    content.push(Ui::caption(format!(
+                        "Index: {} · MTU: {}",
+                        interface
+                            .index
+                            .map_or_else(|| "unknown".into(), |v| v.to_string()),
+                        interface
+                            .mtu
+                            .map_or_else(|| "unknown".into(), |v| v.to_string())
+                    )));
+                }
+                if status.interfaces.len() > 16 {
+                    content.push(Ui::caption("Additional interfaces omitted."));
+                }
+            } else {
+                content.push(Ui::text("Inventory at observation: unavailable or unknown"));
+            }
+        }
+    }
+    Ui::column(content).gap(8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Example, escaped, interface_state, view};
@@ -128,6 +203,45 @@ mod tests {
             if example != Example::Available {
                 assert!(!texts.iter().any(|text| text.contains("example-gateway")));
             }
+        }
+    }
+
+    #[test]
+    fn local_file_view_never_labels_results_live_or_simulated() {
+        use crate::snapshot::Failure;
+        let observed = torii::status::v1::GatewayStatus {
+            gateway_id: "device\nname".into(),
+            observed_at_unix_ms: Some(5),
+            ..Default::default()
+        };
+        let view = super::local_view(&Ok(observed));
+        let built = fusuma::doc::built::<Message, _>(&view);
+        let texts = built.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("historical observation"))
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("May now be stale")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text.contains("device\\nname")));
+        assert!(!texts.iter().any(|text| text.contains("SIMULATED")));
+        for failure in [
+            Failure::Missing,
+            Failure::Stale,
+            Failure::Invalid,
+            Failure::Unavailable,
+        ] {
+            let view = super::local_view(&Err(failure));
+            let built = fusuma::doc::built::<Message, _>(&view);
+            let texts = built.texts();
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text.contains("Historical gateway ID:"))
+            );
         }
     }
 

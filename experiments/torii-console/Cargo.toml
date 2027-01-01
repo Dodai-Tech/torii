@@ -13,3 +13,4 @@ license = "MIT"
 fusuma = "=0.3.1"
 fusuma-platform-desktop = "=0.3.1"
 torii = { version = "0.1.0", path = "../../crates/torii" }
+prost = "=0.13.5"

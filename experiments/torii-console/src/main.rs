@@ -2,6 +2,7 @@
 
 use fusuma::{Children, Env, Length, Program, Task, Ui, button, column, row, scroll, text};
 
+mod snapshot;
 mod status;
 use fusuma_platform_desktop::{Options, RenderLayer, run};
 use torii::apps::{Catalog, load_catalog};
@@ -61,6 +62,7 @@ struct State {
     page: Page,
     catalog: CatalogState,
     example: status::Example,
+    local: Option<Result<torii::status::v1::GatewayStatus, snapshot::Failure>>,
 }
 
 #[derive(Debug)]
@@ -75,6 +77,7 @@ impl Program for Console {
             page: Page::default(),
             catalog: CatalogState::from_result(load_catalog(None, None)),
             example: status::Example::default(),
+            local: None,
         }
     }
 
@@ -109,21 +112,24 @@ impl Program for Console {
 fn page_view(state: &State) -> Ui<Message> {
     match state.page {
         Page::Catalog => catalog_view(&state.catalog),
-        Page::Status => Ui::column(vec![
-            status::view(state.example),
-            Ui::caption("Choose a simulated example:"),
-            Ui::button(
-                "Missing example",
-                Message::Example(status::Example::Missing),
-            ),
-            Ui::button(
-                "Observation example",
-                Message::Example(status::Example::Available),
-            ),
-            Ui::button("Stale example", Message::Example(status::Example::Stale)),
-            Ui::button("Error example", Message::Example(status::Example::Error)),
-        ])
-        .gap(8),
+        Page::Status => match &state.local {
+            Some(result) => status::local_view(result),
+            None => Ui::column(vec![
+                status::view(state.example),
+                Ui::caption("Choose a simulated example:"),
+                Ui::button(
+                    "Missing example",
+                    Message::Example(status::Example::Missing),
+                ),
+                Ui::button(
+                    "Observation example",
+                    Message::Example(status::Example::Available),
+                ),
+                Ui::button("Stale example", Message::Example(status::Example::Stale)),
+                Ui::button("Error example", Message::Example(status::Example::Error)),
+            ])
+            .gap(8),
+        },
     }
 }
 
@@ -149,8 +155,13 @@ fn catalog_view(state: &CatalogState) -> Ui<Message> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let source = snapshot::parse(&std::env::args_os().skip(1).collect::<Vec<_>>())?;
+    let mut initial = Console::init();
+    initial.local = source.map(|source| source.read(std::time::SystemTime::now()));
     run(
-        fusuma::Runner::<Console, 256, 16, 0>::new,
+        move |width, height| {
+            fusuma::Runner::<Console, 256, 16, 0>::with_state(initial, width, height)
+        },
         Options {
             title: "Torii Console — Prototype",
             size: (900, 700),
