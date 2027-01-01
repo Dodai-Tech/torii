@@ -174,6 +174,10 @@ fn structurally_invalid_replies_are_malformed() {
     let mut two = response(0);
     two[5] = 2;
     malformed(two);
+    // Unclaimed bytes after the declared question are not a record.
+    let mut trailing = response(0);
+    trailing.push(0);
+    malformed(trailing);
     // A record body past the end of the message.
     let mut overrun = response(0);
     overrun[6..8].copy_from_slice(&1_u16.to_be_bytes());

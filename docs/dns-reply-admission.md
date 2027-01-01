@@ -28,7 +28,8 @@ service yet, no port is bound, and DNS forwarding remains unavailable.
    ([RFC 4343](https://www.rfc-editor.org/rfc/rfc4343)).
 6. **Structure.** Every record in the answer, authority and additional sections
    must lie inside the message and within the record bound. Compression pointers
-   must target a strictly earlier offset.
+   must target a strictly earlier offset, and the referenced name must end before
+   the pointer. Bytes after the last declared record are rejected.
 
 The reply's answer section is not interpreted: names, chains, bailiwick and
 record data are the resolver's business, not this check's.
@@ -59,12 +60,12 @@ client sees the code the upstream sent.
 | Datagram | 4096 octets | Larger replies are refused rather than parsed |
 | Name | 255 octets | RFC 1035 §2.3.4 |
 | Records | 64 across all sections | One datagram cannot cost unbounded work |
-| Pointers | strictly backwards | Following them always terminates |
+| Pointers | backwards targets, shrinking read window | Referenced names cannot reach back to the pointer |
 
 A legitimate large reply can exceed the record bound and is refused. That
 refusal is deliberate: an unbounded walk is a cost an unauthenticated peer could
 drive. Names may be compressed; a pointer is followed only if it targets an
-earlier offset, which is what makes termination provable without a hop counter.
+earlier offset. The parser also shrinks the readable window to end at that pointer, preventing forward label walks from re-entering it.
 The 255-octet name limit bounds the walk even in the worst legitimate case.
 
 ## Limits

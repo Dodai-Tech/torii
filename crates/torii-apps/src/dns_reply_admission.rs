@@ -274,6 +274,9 @@ fn inspect(datagram: &[u8], outstanding: &Outstanding, rcode: u8) -> Parsed {
         };
         offset = next;
     }
+    if offset != datagram.len() {
+        return Parsed::Malformed;
+    }
     Parsed::Reply { answers, rcode }
 }
 
@@ -301,18 +304,20 @@ fn record_end(datagram: &[u8], offset: usize) -> Option<usize> {
 
 /// Read a possibly compressed name, returning it lowercased and its own end.
 ///
-/// A pointer must target a strictly earlier offset, so following pointers always
-/// terminates; the 255-octet name limit bounds the work either way. Label types
+/// A pointer must target a strictly earlier offset; after following it, the
+/// referenced name must end before that pointer. This prevents revisiting the
+/// pointer by walking labels forward. The 255-octet name limit also applies. Label types
 /// that mark a pointer or are reserved are the only way a length octet can
 /// exceed 63, so a label cannot overrun by more than the message check below.
 fn read_name(datagram: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     let mut name = Vec::new();
     let mut pos = start;
+    let mut ceiling = datagram.len();
     let mut after: Option<usize> = None;
     loop {
-        let length = usize::from(*datagram.get(pos)?);
+        let length = usize::from(*datagram.get(..ceiling)?.get(pos)?);
         if length & 0xc0 == 0xc0 {
-            let low = usize::from(*datagram.get(pos.checked_add(1)?)?);
+            let low = usize::from(*datagram.get(..ceiling)?.get(pos.checked_add(1)?)?);
             let target = (length & 0x3f) << 8 | low;
             if target >= pos {
                 return None;
@@ -320,6 +325,7 @@ fn read_name(datagram: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
             if after.is_none() {
                 after = Some(pos.checked_add(2)?);
             }
+            ceiling = pos;
             pos = target;
             continue;
         }
@@ -331,7 +337,7 @@ fn read_name(datagram: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
             return Some((name, after.unwrap_or(pos.checked_add(1)?)));
         }
         let end = pos.checked_add(1)?.checked_add(length)?;
-        let label = datagram.get(pos.checked_add(1)?..end)?;
+        let label = datagram.get(..ceiling)?.get(pos.checked_add(1)?..end)?;
         if name
             .len()
             .checked_add(1)?
