@@ -19,3 +19,22 @@ Fallback may disclose the full question to a different operator, bypass filterin
 The first scenario checks that wrong-source and wrong-ID responses do not pass its exact-match correlation, leaves primary unanswered until the real policy deadline, sends a distinct transaction to fallback, ignores the stale primary attempt token, and returns a fixed A response with the client's original ID. The second returns NXDOMAIN from the primary and checks for absence of a fallback datagram over a bounded 100 ms window. All socket reads have timeouts; the lab exits after the scenarios. `cargo test --locked -p torii-apps --example dns_loopback_lab` separately checks exact matching of sender, ID, question, truncated and trailing data. The opt-in lab passed on macOS and [hosted Linux](https://github.com/Dodai-Tech/torii/actions/runs/53136731615). Raspberry Pi runtime remains untested.
 
 These are synthetic loopback checks, not a DNS proxy, a complete DNS wire implementation, authenticated upstream validation, or evidence of production readiness. `Instant` and scheduling are sufficient only for this short experiment; a real service needs a trustworthy suspend-aware deadline clock and bounded concurrent I/O. Fixed transaction IDs and exact byte comparison are not secure DNS transport validation; another local process is outside this lab's trust model. No real resolver, TCP, DNSSEC, DNS caching, failure recovery, app health, DHCP adoption, LAN clients, filtering enforcement or WAN traffic is tested. The fixtures do not establish that a primary receiving a query cannot leak it, or that all client implementations respect the intended proxy.
+
+## Standalone operator TOML
+
+`dns_operator_intent::parse` reads a standalone UTF-8 TOML string, bounded to 16 KiB, not the gateway configuration or the app catalog. An empty document means no adoption intent. A present `[adoption]` section requires every field, including `adopt = true`, and rejects unknown fields. For example:
+
+```toml
+[adoption]
+adopt = true
+app_id = "adguard-home"
+network = "home-lan"
+gateway = "192.168.10.1"
+lan_prefix = 24
+pool_start = "192.168.10.100"
+pool_end = "192.168.10.200"
+primary = "192.168.10.2"
+fallback = { mode = "fail_closed" }
+```
+
+A deliberately chosen resolver is written as `fallback = { mode = "resolver", address = "192.168.10.3" }`. The address is an example, not a default. Parsing alone does not grant approval. To construct an offline plan, the caller must explicitly supply `Approval::Granted` separately and a catalog `InstallPlan` whose app ID and network match the document. An absent section produces `None` regardless of approval; a present but unapproved intent is an error. The existing adoption planner still checks capability, addresses and pool geometry. `dns_operator_intent::schema()` exposes a generated JSON Schema for the document data model; schema validity does not replace the plan's semantic checks. There is no CLI, filesystem reader, DHCP integration or listener behind this API. Tests cover missing and malformed intent, unknown fields, approval, identity matching, fallback choices and semantic validation; they do not prove configuration corresponds to the real host, app, operator identity or service health.
