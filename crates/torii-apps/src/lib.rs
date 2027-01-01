@@ -6,6 +6,8 @@ pub mod dns_adoption;
 
 pub mod dns_proxy_policy;
 
+pub mod dns_proxy_orchestrator;
+
 pub mod dns_operator_intent;
 
 pub mod dns_rollout;

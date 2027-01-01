@@ -192,6 +192,18 @@ impl Policy {
         Ok(Decision::Fail)
     }
 
+    /// Cancel the current question without changing upstream health.
+    ///
+    /// This changes only local policy state; it does not stop any transport.
+    ///
+    /// # Errors
+    /// Returns [`Error::Sealed`] on clock regression.
+    pub fn cancel(&mut self, now: u64) -> Result<(), Error> {
+        self.clock(now)?;
+        self.pending = None;
+        Ok(())
+    }
+
     /// Process a deadline; at or after deadline a response is too late.
     ///
     /// # Errors
