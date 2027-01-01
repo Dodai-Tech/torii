@@ -28,7 +28,7 @@ const NIGHTLIES = [[file github gitea];
     ["fuzz.yml" "0 4 * * *" "0 4 * * *"]]
 
 def "test workflows: both hosts have the same workflows" [] {
-    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml" "dhcp-lab.yml" "input-lab.yml" "controller-linux.yml" "wan-dhcp-lab.yml" "vlan-lab.yml" "ipv6-block-lab.yml" "headless-linux.yml" "policy-bundle-lab.yml" "console-linux.yml"])
+    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml" "dhcp-lab.yml" "input-lab.yml" "controller-linux.yml" "wan-dhcp-lab.yml" "vlan-lab.yml" "ipv6-block-lab.yml" "headless-linux.yml" "policy-bundle-lab.yml" "console-linux.yml" "status-handoff-lab.yml"])
     assert equal $gh (workflows ".gitea" | where $it != "actions-update.yml")
 }
 
@@ -122,6 +122,23 @@ def "test workflows: policy bundle lab is manual and hosted only" [] {
 
 def "test workflows: policy bundle lab rejects non-hosted invocation" [] {
     let script = (root | path join scripts ci policy_bundle_lab.nu)
+    let result = (with-env {GITHUB_ACTIONS: false} { do { ^nu $script } | complete })
+    assert ($result.exit_code != 0)
+    assert ($result.stderr | str contains 'requires a manually dispatched disposable GitHub Linux VM')
+}
+
+def "test workflows: status handoff lab is manual and hosted only" [] {
+    let wf = open (root | path join .github workflows status-handoff-lab.yml)
+    assert equal ($wf.on | columns) ["workflow_dispatch"]
+    assert equal $wf.permissions.contents "read"
+    assert equal $wf.jobs.status-handoff-lab.runs-on "ubuntu-24.04"
+    assert equal ($wf.jobs.status-handoff-lab.steps | where {|s| $s.run? != null } | get run) ["nu scripts/ci/status_handoff_lab.nu"]
+    # A copy on the owner's Gitea runners would create real local users there.
+    assert (not ((root | path join .gitea workflows status-handoff-lab.yml) | path exists)) "the handoff lab runs on disposable GitHub hosts only"
+}
+
+def "test workflows: status handoff lab rejects non-hosted invocation" [] {
+    let script = (root | path join scripts ci status_handoff_lab.nu)
     let result = (with-env {GITHUB_ACTIONS: false} { do { ^nu $script } | complete })
     assert ($result.exit_code != 0)
     assert ($result.stderr | str contains 'requires a manually dispatched disposable GitHub Linux VM')

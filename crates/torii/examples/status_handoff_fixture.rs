@@ -1,0 +1,223 @@
+//! Fixture-only separate-UID snapshot handoff for the disposable Linux lab.
+//!
+//! `publish-private` calls the unchanged [`torii::status_publish::publish`], so
+//! the lab observes the current private-directory contract. `publish-handoff`
+//! models a *proposed* group-readable replacement: it creates a new temporary
+//! file with an explicit mode in the destination directory, syncs it, renames
+//! it over the destination and syncs the directory. `read` and `probe-write`
+//! measure what a distinct reader UID may do. Nothing here is shipped, wired to
+//! the CLI, or permission to change the publisher.
+
+#[cfg(unix)]
+mod handoff {
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const OP_PRIVATE: &str = "publish-private";
+    const OP_HANDOFF: &str = "publish-handoff";
+    const OP_READ: &str = "read";
+    const OP_PROBE: &str = "probe-write";
+    const ID: &str = "fixture";
+    const OBSERVED_MS: u64 = 1_700_000_000_000;
+    const MAX_SNAPSHOT: u64 = 65_536;
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) struct Denial {
+        pub(super) op: &'static str,
+        pub(super) error: io::Error,
+    }
+
+    fn deny<T>(op: &'static str, error: io::Error) -> Result<T, Denial> {
+        Err(Denial { op, error })
+    }
+
+    fn invalid(op: &'static str, message: &str) -> Denial {
+        Denial {
+            op,
+            error: io::Error::new(io::ErrorKind::InvalidInput, message.to_owned()),
+        }
+    }
+
+    /// A fixed observation: this lab measures access, never freshness.
+    fn payload() -> Vec<u8> {
+        use prost::Message;
+        torii::status::observed(ID.to_owned(), Some(OBSERVED_MS), &[]).encode_to_vec()
+    }
+
+    fn mode_of(path: &Path) -> io::Result<u32> {
+        Ok(std::fs::metadata(path)?.permissions().mode() & 0o7777)
+    }
+
+    fn publish_private(file: &str) -> Result<String, Denial> {
+        let op = OP_PRIVATE;
+        let bytes = payload();
+        torii::status_publish::publish(Path::new(file), &bytes)
+            .map_err(|error| Denial { op, error })?;
+        let file_mode = mode_of(Path::new(file)).map_err(|error| Denial { op, error })?;
+        Ok(format!("bytes={} file_mode={file_mode:03o}", bytes.len()))
+    }
+
+    fn publish_handoff(directory: &str, file: &str, requested: &str) -> Result<String, Denial> {
+        let op = OP_HANDOFF;
+        let Some(requested) = u32::from_str_radix(requested, 8)
+            .ok()
+            .filter(|m| *m <= 0o777)
+        else {
+            return deny(
+                op,
+                invalid(op, "octal file mode without special bits required").error,
+            );
+        };
+        let directory = Path::new(directory);
+        let file = Path::new(file);
+        if !directory.is_absolute() || !file.is_absolute() {
+            return deny(op, invalid(op, "absolute paths required").error);
+        }
+        if !std::fs::symlink_metadata(directory)
+            .map_err(|error| Denial { op, error })?
+            .is_dir()
+        {
+            return deny(op, invalid(op, "destination is not a directory").error);
+        }
+        let temporary = directory.join(format!(
+            ".status-handoff-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bytes = payload();
+        // The mode is set at creation: a later chmod leaves a readable window.
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(requested)
+            .open(&temporary)
+            .map_err(|error| Denial { op, error })?;
+        let cleanup = Temp(temporary);
+        handle
+            .write_all(&bytes)
+            .and_then(|()| handle.sync_all())
+            .map_err(|error| Denial { op, error })?;
+        drop(handle);
+        std::fs::rename(&cleanup.0, file).map_err(|error| Denial { op, error })?;
+        File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| Denial { op, error })?;
+        let file_mode = mode_of(file).map_err(|error| Denial { op, error })?;
+        Ok(format!("bytes={} file_mode={file_mode:03o}", bytes.len()))
+    }
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Bounded read and decode: access plus a usable snapshot, not access alone.
+    fn read(file: &str) -> Result<String, Denial> {
+        use prost::Message;
+        let op = OP_READ;
+        let mut bytes = Vec::new();
+        File::open(file)
+            .and_then(|file| file.take(MAX_SNAPSHOT + 1).read_to_end(&mut bytes))
+            .map_err(|error| Denial { op, error })?;
+        if bytes.len() as u64 > MAX_SNAPSHOT {
+            return deny(op, invalid(op, "snapshot exceeds 65536 bytes").error);
+        }
+        let status =
+            torii::status::v1::GatewayStatus::decode(bytes.as_slice()).map_err(|error| Denial {
+                op,
+                error: io::Error::new(io::ErrorKind::InvalidData, error),
+            })?;
+        let observed = status.observed_at_unix_ms.ok_or_else(|| Denial {
+            op,
+            error: io::Error::new(io::ErrorKind::InvalidData, "observation time missing"),
+        })?;
+        Ok(format!(
+            "bytes={} id={} observed={observed}",
+            bytes.len(),
+            status.gateway_id
+        ))
+    }
+
+    /// Every escape a reader could try must be denied; a success fails the lab.
+    fn probe_write(directory: &str, file: &str) -> Result<String, Denial> {
+        let op = OP_PROBE;
+        let directory = Path::new(directory);
+        let file = Path::new(file);
+        let created = directory.join("reader-created");
+        if OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&created)
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(&created);
+            return deny(op, invalid(op, "reader created a file").error);
+        }
+        let scratch = std::env::temp_dir().join(format!(
+            ".status-probe-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&scratch, b"probe").map_err(|error| Denial { op, error })?;
+        let replaced = std::fs::rename(&scratch, file);
+        let _ = std::fs::remove_file(&scratch);
+        if replaced.is_ok() {
+            return deny(op, invalid(op, "reader replaced the snapshot").error);
+        }
+        if std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o666)).is_ok() {
+            return deny(op, invalid(op, "reader changed the mode").error);
+        }
+        Ok("create=denied replace=denied chmod=denied".to_owned())
+    }
+
+    pub(super) fn run() -> Result<(&'static str, String), Denial> {
+        let args = std::env::args().skip(1).collect::<Vec<_>>();
+        let strings = args.iter().map(String::as_str).collect::<Vec<_>>();
+        match strings.as_slice() {
+            ["publish-private", file] => Ok((OP_PRIVATE, publish_private(file)?)),
+            ["publish-handoff", directory, file, requested] => {
+                Ok((OP_HANDOFF, publish_handoff(directory, file, requested)?))
+            }
+            ["read", file] => Ok((OP_READ, read(file)?)),
+            ["probe-write", directory, file] => Ok((OP_PROBE, probe_write(directory, file)?)),
+            _ => deny(
+                OP_PRIVATE,
+                invalid(
+                    OP_PRIVATE,
+                    "usage: status_handoff_fixture publish-private FILE | publish-handoff DIR FILE MODE | read FILE | probe-write DIR FILE",
+                )
+                .error,
+            ),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn main() -> std::process::ExitCode {
+    match handoff::run() {
+        Ok((op, fields)) => {
+            println!("status_handoff_fixture op={op} ok {fields}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(denial) => {
+            eprintln!(
+                "status_handoff_fixture op={} denied kind={:?} message={}",
+                denial.op,
+                denial.error.kind(),
+                denial.error
+            );
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!("status_handoff_fixture requires Unix");
+    std::process::ExitCode::FAILURE
+}
