@@ -13,3 +13,5 @@ A separate bounded read-only known-operation inspection reports typed status wit
 `dns_proxy_policy` models bounded, single-flight proxy fallback decisions without sockets or DNS parsing; see `docs/lan-dns-adoption.md` for correlation and privacy limits.
 
 The opt-in `dns_loopback_lab` example checks a fixed synthetic UDP exchange on ephemeral loopback sockets only; it is not a DNS proxy. See `docs/lan-dns-adoption.md`.
+
+`dns_rollout` compares explicit adoption or withdrawal intent with caller-asserted readiness, DHCP ownership and a validated prior resolver list; it only produces an offline preview. See `docs/dns-rollout.md`.
