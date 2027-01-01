@@ -49,6 +49,10 @@ pub enum Lifecycle {
 }
 
 impl Delegation {
+    pub(crate) const fn received_at(&self) -> u64 {
+        self.received_at
+    }
+
     /// Sorted assignments; no implicit WAN exposure or inter-LAN access is granted.
     #[must_use]
     pub fn assignments(&self) -> &[Assignment] {
