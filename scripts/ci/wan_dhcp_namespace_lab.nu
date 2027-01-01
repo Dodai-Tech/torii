@@ -103,8 +103,6 @@ def run-lab [fixture: string, live: bool] {
         if $live {
             # This phase gets its own dnsmasq, veth, route and client namespace;
             # no earlier address or route add/delete can affect its kernel state.
-            checked [ip -n $client addr add 203.0.113.5/32 dev lo] | ignore
-            checked [ip -n $client route add blackhole 203.0.113.0/24 table 101] | ignore
             $jobs = ($jobs | append (job spawn {
                 ^ip netns exec $client tcpdump -l -n -e -vv -s 256 -i eth0 -c 24 'udp and (port 67 or 68)' out+err> $live_capture
             }))

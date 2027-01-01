@@ -265,6 +265,21 @@ mod linux {
         }
     }
 
+    fn install_live_sentinels() -> io::Result<()> {
+        // Install only after acquisition: Linux can source broadcasts from the loopback address.
+        ip(&["-4", "addr", "add", UNRELATED, "dev", "lo"])?;
+        ip(&[
+            "-4",
+            "route",
+            "add",
+            "blackhole",
+            "203.0.113.0/24",
+            "table",
+            "101",
+        ])?;
+        state(false)
+    }
+
     // Only the compiled-in binary and fixed lab arguments may be launched.
     // The local reader detects gross queue delays, but the fixture cannot prove
     // a hard producer-to-reader scheduling bound under arbitrary host stalls.
@@ -331,7 +346,12 @@ mod linux {
                             startup = true;
                             startup_seen = true;
                         } else if startup && line.starts_with("lease ") {
-                            reconciler.record(now, true, &line)?;
+                            install_live_sentinels()?;
+                            reconciler.record(
+                                boot_seconds()?,
+                                child.0.try_wait()?.is_none(),
+                                &line,
+                            )?;
                             break;
                         } else {
                             return Err(io::Error::other("unexpected producer record"));
@@ -398,7 +418,6 @@ mod linux {
             );
         }
         if mode == Some(Mode::Live) {
-            state(false)?;
             let index = nix::net::if_::if_nametoindex("eth0").map_err(io::Error::other)?;
             live_producer(index)?;
             return Ok(());
