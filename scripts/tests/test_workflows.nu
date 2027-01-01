@@ -27,8 +27,22 @@ const NIGHTLIES = [[file github gitea];
     ["fuzz.yml" "0 4 * * *" "0 4 * * *"]]
 
 def "test workflows: both hosts have the same workflows" [] {
-    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml" "dhcp-lab.yml" "input-lab.yml"])
+    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml" "dhcp-lab.yml" "input-lab.yml" "controller-linux.yml"])
     assert equal $gh (workflows ".gitea" | where $it != "actions-update.yml")
+}
+
+def "test workflows: controller Linux tests are manual and hosted" [] {
+    let wf = open (root | path join .github workflows controller-linux.yml)
+    assert equal ($wf.on | columns) ["workflow_dispatch"]
+    assert equal $wf.permissions.contents "read"
+    assert equal $wf.jobs.localhost.runs-on "ubuntu-24.04"
+    assert equal $wf.jobs.musl.runs-on "ubuntu-24.04"
+    assert equal ($wf.jobs.localhost.steps | where {|s| $s.run? != null } | get run) ["nu scripts/ci/controller_linux.nu test"]
+    assert equal $wf.jobs.musl.strategy.matrix.target ["x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl"]
+    let local_toolchain = $wf.jobs.localhost.steps | where {|s| $s.with?.toolchain? != null } | first
+    let cross_toolchain = $wf.jobs.musl.steps | where {|s| $s.with?.toolchain? != null } | first
+    assert equal $local_toolchain.with.toolchain "1.90.0"
+    assert equal $cross_toolchain.with.toolchain "1.90.0"
 }
 
 def "test workflows: Incus lab is manual and GitHub hosted only" [] {
