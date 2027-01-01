@@ -23,3 +23,6 @@ pub mod wan_transport;
 pub mod restart_quarantine;
 #[cfg(any(target_os = "linux", test))]
 mod wan_frame;
+
+/// Experimental scoped WAN configuration reconciliation.
+pub mod wan_reconcile;
