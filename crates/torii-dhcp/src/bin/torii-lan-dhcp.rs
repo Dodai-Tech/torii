@@ -68,13 +68,17 @@ mod linux {
     enum Mode {
         Ephemeral,
         FreshFenced(std::path::PathBuf),
+        #[cfg(target_os = "linux")]
+        FreshSameBoot(std::path::PathBuf),
+        #[cfg(target_os = "linux")]
+        ReopenSameBoot(std::path::PathBuf),
     }
 
     fn parse_args(args: &[std::ffi::OsString]) -> io::Result<(&Path, Mode)> {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: torii-lan-dhcp --ephemeral /absolute/gateway.toml | --fresh-fenced /absolute/new-directory --i-verified-unused-pool /absolute/gateway.toml",
+                "usage: torii-lan-dhcp --ephemeral CONFIG | --fresh-fenced DIR --i-verified-unused-pool CONFIG | --fresh-same-boot DIR --i-verified-unused-pool CONFIG | --reopen-same-boot DIR CONFIG",
             )
         };
         match args {
@@ -87,6 +91,16 @@ mod linux {
             {
                 Ok((Path::new(config), Mode::FreshFenced(directory.into())))
             }
+            #[cfg(target_os = "linux")]
+            [mode, directory, ack, config]
+                if mode == "--fresh-same-boot" && ack == "--i-verified-unused-pool" =>
+            {
+                Ok((Path::new(config), Mode::FreshSameBoot(directory.into())))
+            }
+            #[cfg(target_os = "linux")]
+            [mode, directory, config] if mode == "--reopen-same-boot" => {
+                Ok((Path::new(config), Mode::ReopenSameBoot(directory.into())))
+            }
             _ => Err(invalid()),
         }
     }
@@ -95,6 +109,8 @@ mod linux {
     enum Prepared {
         Ephemeral(torii_dhcp::dhcp_session::Sessions),
         Fenced(torii_dhcp::fenced_sessions::FencedSessions),
+        #[cfg(target_os = "linux")]
+        SameBoot(torii_dhcp::same_boot_store::SameBootStore),
     }
 
     fn prepare(path: &Path, mode: Mode) -> io::Result<(torii_dhcp::Config, Prepared)> {
@@ -103,6 +119,14 @@ mod linux {
             Mode::Ephemeral => Prepared::Ephemeral(sessions),
             Mode::FreshFenced(directory) => Prepared::Fenced(
                 torii_dhcp::fenced_sessions::FencedSessions::bootstrap(sessions, &directory)?,
+            ),
+            #[cfg(target_os = "linux")]
+            Mode::FreshSameBoot(directory) => Prepared::SameBoot(
+                torii_dhcp::same_boot_store::SameBootStore::bootstrap(sessions, &directory)?,
+            ),
+            #[cfg(target_os = "linux")]
+            Mode::ReopenSameBoot(directory) => Prepared::SameBoot(
+                torii_dhcp::same_boot_store::SameBootStore::reopen(sessions, &directory)?,
             ),
         };
         Ok((config, prepared))
@@ -121,6 +145,10 @@ mod linux {
             Prepared::Fenced(sessions) => (
                 LinuxTransport::bind_fenced(&config, sessions)?,
                 "fresh-fenced; all restarts quarantined",
+            ),
+            Prepared::SameBoot(sessions) => (
+                LinuxTransport::bind_same_boot(&config, sessions)?,
+                "same-boot; explicit reopen required",
             ),
         };
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -244,6 +272,8 @@ mod linux {
                     std::hint::black_box(sessions);
                 }
                 Prepared::Fenced(_) => panic!("expected ephemeral"),
+                #[cfg(target_os = "linux")]
+                Prepared::SameBoot(_) => panic!("expected ephemeral"),
             }
             let (_, prepared) = prepare(&path, Mode::FreshFenced(fence.clone()))?;
             match &prepared {
@@ -251,6 +281,8 @@ mod linux {
                     std::hint::black_box(sessions);
                 }
                 Prepared::Ephemeral(_) => panic!("expected fence"),
+                #[cfg(target_os = "linux")]
+                Prepared::SameBoot(_) => panic!("expected fence"),
             }
             assert!(fence.join("dirty.log").exists());
             drop(prepared);
@@ -260,6 +292,36 @@ mod linux {
                     .kind(),
                 io::ErrorKind::AlreadyExists
             );
+            std::fs::remove_dir_all(base)?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn same_boot_modes_fail_closed_before_bind() -> io::Result<()> {
+            let strings = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+            assert!(parse_args(&strings(&["--fresh-same-boot", "/state", "/config"])).is_err());
+            assert_eq!(
+                parse_args(&strings(&["--reopen-same-boot", "/state", "/config"]))?.1,
+                Mode::ReopenSameBoot("/state".into())
+            );
+            let base =
+                std::env::temp_dir().join(format!("torii-same-boot-mode-{}", std::process::id()));
+            std::fs::create_dir(&base)?;
+            let path = base.join("config.toml");
+            std::fs::write(
+                &path,
+                include_str!("../../../../scripts/ci/fixtures/dhcp-lab.toml"),
+            )?;
+            let store = base.join("store");
+            assert!(prepare(&path, Mode::ReopenSameBoot(store.clone())).is_err());
+            let (_, active) = prepare(&path, Mode::FreshSameBoot(store.clone()))?;
+            assert!(prepare(&path, Mode::ReopenSameBoot(store.clone())).is_err());
+            drop(active);
+            let (_, reopened) = prepare(&path, Mode::ReopenSameBoot(store.clone()))?;
+            drop(reopened);
+            std::fs::write(store.join("pending"), b"uncertain")?;
+            assert!(prepare(&path, Mode::ReopenSameBoot(store)).is_err());
             std::fs::remove_dir_all(base)?;
             Ok(())
         }

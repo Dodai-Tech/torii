@@ -127,6 +127,57 @@ def run-lab [server: string] {
         require ((open --raw $log) | str contains 'dhcp_lab_fenced_restart_refused=passed') 'fenced restart was not refused'
         print 'dhcp_lab_fenced_restart_refused=passed'
         print 'dhcp_lab_foreground_service=passed'
+        # A separate fresh store starts only after the fenced service has exited.
+        # Reacquire with the same MAC, kill the daemon, reopen, then renew the
+        # already configured address; no pool reset or new server is allowed.
+        let same_state = ($dir | path join same-boot)
+        # Distinct unused pool: the earlier fenced phase still has a live lease.
+        let same_config = ($dir | path join same-config.toml)
+        open --raw $config | str replace 'pool_start = "192.168.10.20"' 'pool_start = "192.168.10.21"' | str replace 'capacity = 11' 'capacity = 10' | save $same_config
+        let same_lease = '192.168.10.21|255.255.255.0|192.168.10.1|192.168.10.53'
+        let trigger = ($dir | path join restart-trigger)
+        let same_log = ($dir | path join same.log)
+        let same_result = ($dir | path join same-result)
+        let same_renew = ($dir | path join same-renew)
+        let same_pid = ($dir | path join same.pid)
+        checked [ip -n $names.lan addr flush dev eth0] | ignore
+        $jobs = ($jobs | append (job spawn { ^ip netns exec $names.gateway $server --disposable-ci-persistent $same_config $trigger $same_state out+err> $same_log }))
+        mut started = false
+        for _ in 0..99 {
+            if ($same_log | path exists) and ((open --raw $same_log) | str contains 'same-boot; explicit reopen required') { $started = true; break }
+            sleep 100ms
+        }
+        require $started 'same-boot fresh service failed to start'
+        $jobs = ($jobs | append (job spawn {
+            with-env {TORII_DHCP_RESULT: $same_result, TORII_DHCP_RENEW: $same_renew} {
+                ^ip netns exec $names.lan busybox udhcpc -f -n -t 5 -T 2 -B -C -i eth0 -p $same_pid -s $hook out+err> $client
+            }
+        }))
+        mut same_bound = false
+        for _ in 0..149 { if ($same_result | path exists) and ($same_pid | path exists) { $same_bound = true; break }; sleep 100ms }
+        require $same_bound 'same-boot client did not acquire'
+        require ((open --raw $same_result | str trim) == $same_lease) 'same-boot initial lease differs'
+        '' | save $trigger
+        mut reopened = false
+        for _ in 0..99 {
+            if ((open --raw $same_log) | split row 'same-boot; explicit reopen required' | length) >= 3 { $reopened = true; break }
+            sleep 100ms
+        }
+        require $reopened 'same-boot service did not reopen'
+        let spid = (open --raw $same_pid | str trim)
+        require ($spid =~ '^[0-9]+$') 'invalid same-boot client PID'
+        checked [kill -USR1 $spid] | ignore
+        mut same_renewed = false
+        for _ in 0..149 { if ($same_renew | path exists) { $same_renewed = true; break }; sleep 100ms }
+        require $same_renewed 'persisted lease did not renew'
+        require ((open --raw $same_renew | str trim) == $same_lease) 'persisted renewal differs'
+        print 'dhcp_lab_same_boot_kill_reopen_renew=passed'
+        checked [kill -TERM $spid] | ignore
+        '' | save $"($trigger).stop"
+        mut same_stopped = false
+        for _ in 0..79 { if ((open --raw $same_log) | str contains 'dhcp_lab_same_boot_shutdown=passed') { $same_stopped = true; break }; sleep 100ms }
+        require $same_stopped 'same-boot service did not shut down'
+
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {

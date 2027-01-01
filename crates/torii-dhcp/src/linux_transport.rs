@@ -17,7 +17,9 @@ use nix::sys::socket::{
     bind, recvmsg, sendmsg, setsockopt, socket, sockopt,
 };
 
-use crate::dhcp_runtime::{DatagramBridge, Ingress, fenced_scoped};
+use crate::dhcp_runtime::{
+    DatagramBridge, Ingress, ScopedReply, fenced_scoped, scoped_destination,
+};
 use crate::dhcp_session::{SessionError, Sessions};
 use crate::dhcp_wire::MAX_PACKET_BYTES;
 use crate::fenced_sessions::FencedSessions;
@@ -45,6 +47,7 @@ pub struct LinuxTransport {
 enum Backend {
     Ephemeral(DatagramBridge),
     Fenced(FencedSessions),
+    SameBoot(crate::same_boot_store::SameBootStore),
 }
 
 impl LinuxTransport {
@@ -87,6 +90,24 @@ impl LinuxTransport {
         Self::bind_backend(config, Backend::Fenced(sessions))
     }
 
+    /// Bind with an already initialized or reopened same-boot store.
+    ///
+    /// # Errors
+    /// Rejects mismatched configuration and propagates socket failures.
+    pub fn bind_same_boot(
+        config: &crate::Config,
+        sessions: crate::same_boot_store::SameBootStore,
+    ) -> io::Result<Self> {
+        let gateway: Ipv4Addr = config.lan_address().parse().map_err(io::Error::other)?;
+        if !sessions.matches_gateway(gateway, config.lan_prefix()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session LAN and explicit DNS settings must match gateway",
+            ));
+        }
+        Self::bind_backend(config, Backend::SameBoot(sessions))
+    }
+
     fn bind_backend(config: &crate::Config, backend: Backend) -> io::Result<Self> {
         let interface = config.lan_interface().to_owned();
         let gateway: Ipv4Addr = config.lan_address().parse().map_err(io::Error::other)?;
@@ -123,8 +144,8 @@ impl LinuxTransport {
     /// limited broadcast from their `ciaddr:68`, are supported. Bound requests
     /// receive a unicast ACK. Relays are rejected. The
     /// configured gateway must be the incoming interface's selected local
-    /// address. Session changes can precede a send error; lease state is memory
-    /// only and must not be used as a production authority.
+    /// address. Session changes can precede a send error; the experimental backends
+    /// must not be used as a production lease authority.
     ///
     /// # Errors
     /// Returns socket/metadata errors, an interface replacement error, and
@@ -196,6 +217,20 @@ impl LinuxTransport {
                 Some(reply) => reply,
                 None => return Ok(Outcome::Dropped),
             },
+            Backend::SameBoot(store) => {
+                let destination = match scoped_destination(&bytes[..len], ingress) {
+                    Ok(destination) => destination,
+                    Err(SessionError::Packet) => return Ok(Outcome::Dropped),
+                    Err(error) => return Err(io::Error::other(error)),
+                };
+                match store.handle(&bytes[..len])? {
+                    Some(packet) => ScopedReply {
+                        packet,
+                        destination,
+                    },
+                    None => return Ok(Outcome::Dropped),
+                }
+            }
         };
         let pktinfo = nix::libc::in_pktinfo {
             ipi_ifindex: i32::try_from(self.index).map_err(io::Error::other)?,

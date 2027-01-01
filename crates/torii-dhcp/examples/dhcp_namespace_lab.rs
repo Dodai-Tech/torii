@@ -7,7 +7,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let mode = args.first().map(String::as_str);
     if !(matches!(mode, Some("--disposable-ci-client")) && args.len() == 1
-        || matches!(mode, Some("--disposable-ci-supervise")) && args.len() == 4)
+        || matches!(mode, Some("--disposable-ci-supervise")) && args.len() == 4
+        || matches!(mode, Some("--disposable-ci-persistent")) && args.len() == 4)
         || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
         || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
         || std::env::var("GITHUB_EVENT_NAME").as_deref() != Ok("workflow_dispatch")
@@ -20,6 +21,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if mode == Some("--disposable-ci-client") {
         broadcast_rebind()
+    } else if mode == Some("--disposable-ci-persistent") {
+        supervise_persistent(&args[1], &args[2], &args[3])
     } else {
         supervise(&args[1], &args[2], &args[3])
     }
@@ -103,6 +106,92 @@ fn supervise(config: &str, stop: &str, fence: &str) -> Result<(), Box<dyn std::e
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("Linux only");
+}
+
+// Two fixed service invocations, with the old process killed and reaped before reopen.
+#[cfg(target_os = "linux")]
+fn supervise_persistent(
+    config: &str,
+    trigger: &str,
+    state: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::{self, Write},
+        path::Path,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let exe = std::env::current_exe()?
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("missing target"))?
+        .join("torii-lan-dhcp");
+    let mut child = Command::new(&exe)
+        .args([
+            "--fresh-same-boot",
+            state,
+            "--i-verified-unused-pool",
+            config,
+        ])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        if child.try_wait()?.is_some() {
+            return Err(io::Error::other("fresh service exited").into());
+        }
+        if Path::new(trigger).exists() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::other("fixture timed out").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill()?;
+    child.wait()?;
+    let mut reopened = Command::new(exe)
+        .args(["--reopen-same-boot", state, config])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    println!("dhcp_lab_same_boot_reopened=started");
+    io::stdout().flush()?;
+    let end = format!("{trigger}.stop");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if reopened.try_wait()?.is_some() {
+            return Err(io::Error::other("reopened service exited").into());
+        }
+        if Path::new(&end).exists() {
+            reopened
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("stdin unavailable"))?
+                .write_all(b"s")?;
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                if let Some(status) = reopened.try_wait()? {
+                    if !status.success() {
+                        return Err(io::Error::other("reopened shutdown failed").into());
+                    }
+                    println!("dhcp_lab_same_boot_shutdown=passed");
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            reopened.kill()?;
+            reopened.wait()?;
+            return Err(io::Error::other("shutdown timeout").into());
+        }
+        if Instant::now() >= deadline {
+            reopened.kill()?;
+            reopened.wait()?;
+            return Err(io::Error::other("reopen timeout").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 // A fixed synthetic client reuses the MAC-only lease obtained by udhcpc -C.

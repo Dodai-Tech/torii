@@ -1,4 +1,4 @@
-//! Explicit Linux same-boot session persistence; not wired into the LAN service.
+//! Explicit Linux same-boot session persistence for the opt-in LAN service.
 //!
 //! This store assumes an operator-established unused pool and a trusted, stable,
 //! private local directory. All writers must cooperate; it does not prevent other
@@ -132,6 +132,10 @@ fn read_snapshot(directory: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl SameBootStore {
+    pub(crate) fn matches_gateway(&self, gateway: std::net::Ipv4Addr, prefix: u8) -> bool {
+        self.sessions.matches_gateway(gateway, prefix)
+    }
+
     /// Create a new store only for an operator-verified unused pool.
     ///
     /// This creates a fresh directory, never resets an existing one. The caller
