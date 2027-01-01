@@ -267,6 +267,7 @@ def main [--inside, --server: string] {
         run-lab $server
     } else {
         ^cargo test --locked -p torii-dhcp --lib same_boot_store::tests
+        ^cargo test --locked -p torii-dhcp --bin torii-lan-dhcp --test checkpoint_guidance
         ^cargo build --locked -p torii-dhcp --example dhcp_namespace_lab --bin torii-lan-dhcp
         ^cargo build --locked -p torii --example dns_rollout_fixture
         ^sudo -n apt-get update -qq
