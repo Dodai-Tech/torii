@@ -25,11 +25,15 @@ fn slots(addresses: &str, routes: &str) -> io::Result<(bool, bool)> {
     let bad = || io::Error::other("unexpected fixed fixture observation");
     let addresses: Value = serde_json::from_str(addresses).map_err(|_| bad())?;
     let links = addresses.as_array().ok_or_else(bad)?;
-    if links.len() != 1 || links[0]["ifname"] != "eth0" {
-        return Err(bad());
-    }
-    let infos = links[0]["addr_info"].as_array().ok_or_else(bad)?;
-    let address = match infos.as_slice() {
+    let infos = match links.as_slice() {
+        // iproute2 may omit the link entirely in an IPv4-only address dump.
+        [] => &[][..],
+        [link] if link["ifname"] == "eth0" => {
+            link["addr_info"].as_array().ok_or_else(bad)?.as_slice()
+        }
+        _ => return Err(bad()),
+    };
+    let address = match infos {
         [] => false,
         [entry]
             if entry["family"] == "inet"
@@ -83,6 +87,9 @@ fn observe(
     address_owner: u64,
     route_owner: u64,
 ) -> io::Result<Observation> {
+    if nix::net::if_::if_nametoindex("eth0").map_err(io::Error::other)? != scope.interface_index {
+        return Err(io::Error::other("fixture interface index changed"));
+    }
     let (address, route) = slots(&raw.0, &raw.1).inspect_err(|_| {
         // These are fixed synthetic addresses in a disposable namespace.
         eprintln!(
@@ -162,11 +169,11 @@ pub(super) fn exercise(index: u32) -> io::Result<()> {
         "onlink",
     ])?;
     let foreign = snapshot()?;
-    if slots(&foreign.0, &foreign.1)? != (true, true) {
-        return Err(io::Error::other("foreign fixture resources not observed"));
-    }
     for (a, r) in [(FOREIGN, OWNER), (OWNER, FOREIGN)] {
         let obs = observe(scope, 2, &foreign, a, r)?;
+        if matches!(obs.address, Observed::Empty) || matches!(obs.route, Observed::Empty) {
+            return Err(io::Error::other("foreign fixture resources not observed"));
+        }
         if wan_ownership::plan(scope, 2, claim(scope, LEASE), obs, empty)
             != Err(Rejection::Conflict)
         {
@@ -254,6 +261,7 @@ mod tests {
     fn adapter_rejects_unexpected_or_multiple_slots() {
         let empty = r#"[{"ifname":"eth0","addr_info":[]}]"#;
         assert_eq!(slots(empty, "[]").ok(), Some((false, false)));
+        assert_eq!(slots("[]", "[]").ok(), Some((false, false)));
         let address = r#"[{"ifname":"eth0","addr_info":[{"family":"inet","local":"198.18.0.20","prefixlen":24,"scope":"global","flags":["noprefixroute"]}]}]"#;
         let route = r#"[{"dst":"default","gateway":"198.18.0.1","dev":"eth0","table":100,"flags":["onlink"]}]"#;
         assert_eq!(slots(address, route).ok(), Some((true, true)));
