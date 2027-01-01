@@ -6,5 +6,6 @@ pub mod inventory;
 pub mod ipv6_policy;
 pub mod lab_firewall;
 pub mod policy_bundle;
+pub mod policy_update;
 pub mod vlan_firewall;
 pub mod vlan_plan;

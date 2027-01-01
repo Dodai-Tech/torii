@@ -1,6 +1,15 @@
 //! Offline first-install composition of explicitly scoped firewall previews.
 
+use std::fmt::Write as _;
+
 use crate::{Config, firewall, input_policy, ipv6_policy};
+
+// The only table families and names managed by first-install and replacement.
+pub(crate) const OWNED_TABLES: [(&str, &str); 3] = [
+    ("ip", "torii_gateway"),
+    ("ip", "torii_input"),
+    ("ip6", "torii_ipv6_block"),
+];
 
 /// Which IPv4 forwarding policy to include.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,14 +92,17 @@ pub fn plan(config: &Config, options: &Options<'_>) -> Result<Bundle, String> {
     let input = input_policy::render(config, &options.input)?;
     let forward = firewall::render(config).map_err(|error| error.to_string())?;
     let ipv6 = ipv6_policy::render_block();
-    let batch = format!(
+    let mut batch = String::from(
         "# First-install preview only; send as one transaction in a fresh isolated ruleset.\n\
-         # Existing base chains and conntrack may still alter behavior.\n\
-         create table ip torii_gateway\n\
-         create table ip torii_input\n\
-         create table ip6 torii_ipv6_block\n\
-         {forward}{input}{ipv6}"
+         # Existing base chains and conntrack may still alter behavior.\n",
     );
+    for (family, name) in OWNED_TABLES {
+        writeln!(batch, "create table {family} {name}").map_err(|_| "render failed")?;
+    }
+    batch.push_str(&forward);
+    batch.push_str(&input);
+    batch.push_str(ipv6);
+
     Ok(Bundle { batch })
 }
 
