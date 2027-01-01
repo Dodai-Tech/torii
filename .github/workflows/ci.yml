@@ -37,6 +37,8 @@ jobs:
         run: nu scripts/ci/apt.nu
       - name: Quality gate
         run: nu scripts/ci/quality_gate.nu
+      - name: Fixed DNS loopback lab
+        run: cargo run --locked -p torii-apps --example dns_loopback_lab -- --run
 
   # The binary ships for all three systems: paths, line endings and process
   # handling differ there.
