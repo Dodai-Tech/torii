@@ -12,7 +12,7 @@ def main [mode: string, target?: string] {
     match $mode {
         "test" => {
             if $target != null { error make {msg: "test mode takes no target"} }
-            if (sys host | get name) != "Linux" { error make {msg: "controller test mode requires Linux sysfs"} }
+            if $nu.os-info.name != 'linux' { error make {msg: "controller test mode requires Linux sysfs"} }
             checked [+1.90.0 test --locked -p torii-controller --all-targets]
             checked [+1.90.0 build --locked -p torii --bin torii]
             let binary = ($env.CURRENT_FILE | path dirname | path join .. .. target debug torii | path expand)
