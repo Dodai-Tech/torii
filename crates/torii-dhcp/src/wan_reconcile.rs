@@ -4,7 +4,7 @@
 use std::io;
 use std::net::Ipv4Addr;
 
-const MAX_RECORD: usize = 1024;
+pub(crate) const MAX_RECORD: usize = 1024;
 const MAX_DNS: usize = 16;
 
 /// Canonical IPv4 prefix that must not overlap a WAN lease's connected subnet.

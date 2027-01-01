@@ -16,4 +16,6 @@ An optional Unix-only `fenced_sessions` library experiment writes and synchroniz
 
 The offline `wan_reconcile` seam validates typed scoped address, route and DNS intent and drives an injected executor; it does not apply or persist network configuration. See the WAN DHCP notes for producer liveness, ownership and failure limits.
 
+The offline `wan_record_envelope` codec frames WAN records with an injected epoch, contiguous sequence and sampling time for the admission gate, and sequences them on the sender side; it is not wired into the producer and authenticates nothing. See `docs/wan-record-envelope.md`.
+
 The Linux-only `same_boot_store` provides opt-in bounded synchronized snapshots and conservative same-boot recovery for explicit foreground modes. Reopen failures provide typed diagnostics, not authority to repair or reset state. See `docs/dhcp.md` for lock, clock, crash and filesystem assumptions.

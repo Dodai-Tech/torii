@@ -35,3 +35,6 @@ pub mod wan_ownership;
 
 /// Offline admission for externally attested WAN record provenance.
 pub mod wan_record_admission;
+
+/// Offline bounded envelope framing and sender-side sequencing for WAN records.
+pub mod wan_record_envelope;
