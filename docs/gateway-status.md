@@ -30,8 +30,9 @@ Schema evolution is additive: never reuse field numbers or enum values, reserve
 removed names/numbers, and preserve the `v1` package's wire semantics. When a
 real controller exists, authenticate the gateway before trusting its ID or status,
 and test independently versioned implementations over the selected transport.
-The included local wire test verifies message compatibility only, not a network
-protocol, TLS or hardware.
+The local wire test verifies message compatibility only. The separate
+[controller status responder](controller-status.md) serves a caller-supplied
+snapshot over mutual TLS; it does not ingest gateway reports or run a service.
 
 ## Verification
 
