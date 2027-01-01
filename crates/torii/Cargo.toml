@@ -27,9 +27,9 @@ torii-linux.workspace = true
 torii-dhcp.workspace = true
 torii-protocol.workspace = true
 torii-apps.workspace = true
+prost.workspace = true
 
 [dev-dependencies]
-prost.workspace = true
 serde_json.workspace = true
 protoc-bin-vendored.workspace = true
 

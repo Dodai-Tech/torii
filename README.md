@@ -17,9 +17,11 @@ cargo build --release
 ./target/release/torii plan examples/gateway.toml
 ./target/release/torii firewall-preview examples/gateway.toml
 ./target/release/torii interfaces   # Linux only
+# Explicit local snapshot; directory must already be private and trusted:
+./target/release/torii status-publish examples/gateway.toml gateway-1 /absolute/private/snapshot.pb
 ```
 
-The first three commands read only the named file; `interfaces` reads local Linux sysfs. None requires elevated privileges or changes network settings. A valid plan expresses **intent**, not an enforced rule. The nftables output is a preview for a fresh isolated IPv4 ruleset: its default-drop forward chain can affect unrelated IPv4 forwarding, and it does not protect router-local services or manage IPv6. Do not apply it to a live host. Invalid configuration or read errors exit nonzero; invalid command syntax exits 2.
+The first three commands read only the named file; `interfaces` reads local Linux sysfs. `status-publish` additionally atomically replaces its explicit local output file in a private trusted directory. None requires elevated privileges or changes network settings. A valid plan expresses **intent**, not an enforced rule. The nftables output is a preview for a fresh isolated IPv4 ruleset: its default-drop forward chain can affect unrelated IPv4 forwarding, and it does not protect router-local services or manage IPv6. Do not apply it to a live host. Invalid configuration or read errors exit nonzero; invalid command syntax exits 2.
 
 The file requires distinct WAN and LAN interface names, WAN IPv4 DHCP, a LAN IPv4 host address and prefix, and explicit `wan_ingress = "deny"`. Unknown fields are rejected. See [configuration](docs/configuration.md) and [the example](examples/gateway.toml).
 

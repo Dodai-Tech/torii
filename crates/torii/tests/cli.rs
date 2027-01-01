@@ -111,3 +111,55 @@ fn version_matches() {
         format!("torii {}", env!("CARGO_PKG_VERSION"))
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn status_publish_rejects_bad_config_and_does_not_overwrite_config() {
+    let input = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/gateway.toml");
+    let before = std::fs::read(input).expect("fixture");
+    let output = bin()
+        .args(["status-publish", input, "router-1", input])
+        .output()
+        .expect("command");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must differ"));
+    assert_eq!(std::fs::read(input).expect("fixture"), before);
+    let output = bin()
+        .args([
+            "status-publish",
+            "missing-file.toml",
+            "router-1",
+            "/tmp/snapshot.pb",
+        ])
+        .output()
+        .expect("command");
+    assert!(!output.status.success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_publish_real_inventory_to_private_directory() {
+    use prost::Message;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("torii-status-cli-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("private test dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let output = dir.join("snapshot.pb");
+    let config = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/gateway.toml");
+    let result = bin()
+        .args(["status-publish", config, "gateway-1"])
+        .arg(&output)
+        .output()
+        .expect("command");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = std::fs::read(&output).expect("snapshot");
+    let snapshot = torii::status::v1::GatewayStatus::decode(bytes.as_slice()).expect("protobuf");
+    assert_eq!(snapshot.gateway_id, "gateway-1");
+    assert!(snapshot.observed_at_unix_ms.is_some());
+    assert_eq!(snapshot.inventory_availability, 1);
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}

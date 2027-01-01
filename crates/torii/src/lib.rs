@@ -6,3 +6,5 @@ pub use torii_dhcp::{dhcp, dhcp_session, dhcp_wire};
 pub use torii_gateway::{coordinator, recovery, transaction};
 pub use torii_linux::{firewall, inventory, lab_firewall};
 pub mod status;
+#[cfg(unix)]
+pub mod status_publish;

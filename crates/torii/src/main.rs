@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-const HELP: &str = "torii — gateway configuration tools\n\nUsage: torii <validate|plan|firewall-preview> <config.toml>\n       torii interfaces\n       torii --help | --version\n\nNo command applies changes to the host.";
+const HELP: &str = "torii — gateway configuration tools\n\nUsage: torii <validate|plan|firewall-preview> <config.toml>\n       torii interfaces\n       torii status-publish <config.toml> <gateway-id> </absolute/snapshot.pb>\n       torii --help | --version\n\nOnly status-publish writes a local snapshot; no command changes networking.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -21,6 +21,21 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("interfaces: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let [command, config, id, output] = args.as_slice()
+        && command == "status-publish"
+    {
+        return match publish_status(
+            std::path::Path::new(config),
+            id,
+            std::path::Path::new(output),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("status-publish: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -90,4 +105,43 @@ fn read_config(path: &std::path::Path) -> io::Result<String> {
         ));
     }
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(unix)]
+fn publish_status(
+    config_path: &std::path::Path,
+    id: &std::ffi::OsStr,
+    output: &std::path::Path,
+) -> io::Result<()> {
+    let id = id
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "gateway ID must be UTF-8"))?;
+    let config = torii::parse_config(&read_config(config_path)?).map_err(io::Error::other)?;
+    // Avoid overwriting the validated input, including a symlink alias.
+    if let (Ok(input), Ok(destination)) = (
+        std::fs::canonicalize(config_path),
+        std::fs::canonicalize(output),
+    ) && input == destination
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot must differ from config file",
+        ));
+    }
+    let interfaces = torii::inventory::inventory()?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_millis();
+    let millis = u64::try_from(millis).map_err(io::Error::other)?;
+    let bytes = torii::status_publish::encode(&config, id, millis, &interfaces)?;
+    torii::status_publish::publish(output, &bytes)
+}
+
+#[cfg(not(unix))]
+fn publish_status(_: &std::path::Path, _: &std::ffi::OsStr, _: &std::path::Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "snapshot publication requires Unix",
+    ))
 }
