@@ -12,7 +12,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() != 2
-        || args[0] != "--disposable-ci-vm"
+        || !matches!(
+            args[0].as_str(),
+            "--disposable-ci-vm" | "--disposable-ci-supervise"
+        )
         || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
         || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
         || std::env::var("GITHUB_EVENT_NAME").as_deref() != Ok("workflow_dispatch")
@@ -22,6 +25,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "requires disposable hosted VM and separate network namespace",
         )
         .into());
+    }
+    if args[0] == "--disposable-ci-supervise" {
+        return supervise(Path::new(&args[1]));
     }
     let assigned = Path::new(&args[1]);
     let mut socket = WanSocket::bind_with_linklayer("eth0", [0x02, 0x54, 0x00, 0x12, 0x34, 0x56])?;
@@ -74,8 +80,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if socket.tick(renewed.expires_at, [1, 2, 3, 4])? != Some(Event::Expired) {
         return Err(io::Error::other("lease did not expire at simulated deadline").into());
     }
+    // Ensure the next phase can bind UDP/68 before reporting completion.
+    drop(socket);
     println!("wan_lab_simulated_expiry=passed");
     Ok(())
+}
+
+// Fixed lab-only supervisor: no arbitrary executable or arguments accepted.
+#[cfg(target_os = "linux")]
+fn supervise(stop: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::{self, Write},
+        path::Path,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let executable = std::env::current_exe()?;
+    let binary = executable
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("missing target directory"))?
+        .join("torii-wan-dhcp");
+    let mut child = Command::new(binary)
+        .args(["eth0", "02:54:00:12:34:56", "--link-layer"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!("WAN service exited early: {status}")).into());
+        }
+        if stop.exists() {
+            // Dropping the only writer causes EOF, exercising the real shutdown path.
+            drop(child.stdin.take());
+            let shutdown_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < shutdown_deadline {
+                if let Some(status) = child.try_wait()? {
+                    if !status.success() {
+                        return Err(
+                            io::Error::other(format!("WAN service shutdown: {status}")).into()
+                        );
+                    }
+                    println!("wan_lab_foreground_shutdown=passed");
+                    io::stdout().flush()?;
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::other("WAN service did not shut down").into());
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::other("WAN lab supervisor timed out").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -19,6 +19,19 @@ def await-marker [file: string, marker: string, message: string] {
     error make {msg: $message}
 }
 
+# Match all fixed network settings, not merely the presence of a lease record.
+export def matching-lease-count [log: string] {
+    $log | lines | where {|line| $line | str starts-with 'lease address=198.18.0.20 netmask=255.255.255.0 router=198.18.0.1 dns=198.18.0.53 server=198.18.0.1 renew_in=' } | length
+}
+
+def await-leases [file: string, count: int, iterations: int] {
+    for _ in 1..$iterations {
+        if ($file | path exists) and ((matching-lease-count (open --raw $file)) >= $count) { return }
+        sleep 100ms
+    }
+    error make {msg: $"foreground WAN service did not emit ($count) matching leases"}
+}
+
 def run-lab [fixture: string] {
     let id = (random uuid | str substring 0..7 | str replace --all '-' '')
     let server = $"tw($id)s"
@@ -31,6 +44,9 @@ def run-lab [fixture: string] {
     let capture = ($dir | path join capture.log)
     let acquisition_capture = ($dir | path join acquisition.log)
     let socket_trace = ($dir | path join socket.trace)
+    let foreground_log = ($dir | path join foreground.log)
+    let foreground_capture = ($dir | path join foreground-capture.log)
+    let stop = ($dir | path join stop)
     let assigned = ($dir | path join assigned)
     let leases = ($dir | path join leases)
     mut created = []
@@ -91,10 +107,37 @@ def run-lab [fixture: string] {
         await-marker $client_log 'wan_lab_simulated_expiry=passed' 'simulated expiry event not emitted'
         print 'wan_lab_unicast_renewal=passed'
         print 'wan_lab_simulated_expiry=passed'
+        # Repeat using the actual foreground binary and real elapsed time. The
+        # socket fixture drops its socket before its final marker, so UDP/68 is free.
+        checked [ip -n $client addr del 198.18.0.20/24 dev eth0] | ignore
+        let before_service = (do { ^ip -n $client -4 route get 198.18.0.1 } | complete)
+        require ($before_service.exit_code != 0) 'unexpected route to server before foreground acquisition'
+        require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'foreground client already has an IPv4 address'
+        $jobs = ($jobs | append (job spawn {
+            ^ip netns exec $server tcpdump -l -n -i eth0 -c 1 'udp and src host 198.18.0.20 and dst host 198.18.0.1 and dst port 67' out+err> $foreground_capture
+        }))
+        await-marker $foreground_capture 'listening on eth0' 'foreground tcpdump did not start'
+        $jobs = ($jobs | append (job spawn {
+            ^ip netns exec $client $fixture --disposable-ci-supervise $stop out+err> $foreground_log
+        }))
+        await-leases $foreground_log 1 300
+        require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'foreground service unexpectedly configured an address'
+        print 'wan_lab_foreground_preaddress=passed'
+        checked [ip -n $client addr add 198.18.0.20/24 dev eth0] | ignore
+        # dnsmasq's fixed 2-minute lease has T1 near 60 seconds; wait for
+        # both the real unicast packet and a second validated lease record.
+        await-leases $foreground_log 2 1000
+        await-marker $foreground_capture '198.18.0.20.68 > 198.18.0.1.67' 'foreground unicast renewal packet not observed'
+        require ((open --raw $foreground_log) | str contains 'withdraw reason=startup') 'startup withdrawal missing'
+        print 'wan_lab_foreground_unicast_renewal=passed'
+        '' | save $stop
+        await-marker $foreground_log 'wan_lab_foreground_shutdown=passed' 'foreground WAN service did not shut down cleanly'
+        require ((open --raw $foreground_log) | str contains 'withdraw reason=shutdown') 'shutdown withdrawal missing'
+        print 'wan_lab_foreground_stdin_eof=passed'
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {
-        for file in [$server_log $client_log $capture $acquisition_capture $socket_trace] { if ($file | path exists) { print -e (open --raw $file) } }
+        for file in [$server_log $client_log $capture $acquisition_capture $socket_trace $foreground_log $foreground_capture] { if ($file | path exists) { print -e (open --raw $file) } }
         if $client in $created {
             # Diagnose reverse-path filtering without weakening it or changing routes.
             for command in [
@@ -138,7 +181,7 @@ def main [--inside, --fixture: string] {
         require ($fixture != null) 'requires prebuilt fixture binary'
         run-lab $fixture
     } else {
-        ^cargo build --locked -p torii-dhcp --example wan_namespace_lab
+        ^cargo build --locked -p torii-dhcp --example wan_namespace_lab --bin torii-wan-dhcp
         ^sudo -n apt-get update -qq
         ^sudo -n apt-get install -y -qq dnsmasq-base tcpdump strace ethtool
         let binary = ($root | path join target debug examples wan_namespace_lab)
