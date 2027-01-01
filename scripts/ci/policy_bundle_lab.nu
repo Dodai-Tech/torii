@@ -1,0 +1,175 @@
+#!/usr/bin/env nu
+# Only a manually dispatched, disposable GitHub-hosted Linux VM.
+
+def checked [command: list<string>] {
+    let r = (do { run-external $command.0 ...($command | skip 1) } | complete)
+    if $r.exit_code != 0 { error make {msg: $"command failed: ($command | str join ' ')\n($r.stderr)"} }
+    $r.stdout
+}
+
+def require [condition: bool, message: string] {
+    if not $condition { error make {msg: $message} }
+}
+
+# Negatives only accept ping's unreachable/timeout exit 1, not execution errors.
+def ping-probe [ns: string, address: string, family: string, expected: bool] {
+    let r = (do { ^ip netns exec $ns ping $family -n -c 1 -W 2 -w 3 $address } | complete)
+    if ($expected and $r.exit_code != 0) or (not $expected and $r.exit_code != 1) {
+        error make {msg: $"ping ($family) ($address): expected=($expected), exit=($r.exit_code), stderr=($r.stderr)"}
+    }
+}
+
+def tcp-probe [ns: string, fixture: string, mode: string, expected: bool] {
+    let r = (do { ^ip netns exec $ns $fixture $mode } | complete)
+    if ($expected and $r.exit_code != 0) or (not $expected and $r.exit_code != 1) {
+        error make {msg: $"($mode): expected=($expected), exit=($r.exit_code), stderr=($r.stderr)"}
+    }
+}
+
+def link-lan [id: string, index: string, gateway: string, peer: string] {
+    let a = $"bp($id)($index)a"
+    let b = $"bp($id)($index)b"
+    # Create veth in owned gateway, not host, so namespace deletion cleans it.
+    checked [ip -n $gateway link add $a type veth peer name $b] | ignore
+    checked [ip -n $gateway link set $b netns $peer] | ignore
+    checked [ip -n $gateway link set $a master eth1] | ignore
+    checked [ip -n $gateway link set $a up] | ignore
+    checked [ip -n $peer link set $b name eth0] | ignore
+    checked [ip -n $peer link set eth0 up] | ignore
+}
+
+def run-lab [bundle: string, fixture: string] {
+    let id = (random uuid | str substring 0..7 | str replace --all '-' '')
+    let n = {gateway: $"bp($id)g", allowed: $"bp($id)a", other: $"bp($id)o", wan: $"bp($id)w", c1: $"bp($id)1", c2: $"bp($id)2", c3: $"bp($id)3"}
+    let dir = (checked [mktemp -d /tmp/torii-bundle.XXXXXXXX] | str trim)
+    let log = ($dir | path join service.log)
+    mut created = []
+    mut jobs = []
+    let result = (try {
+        let preview = (checked [$bundle])
+        for name in [$n.gateway $n.allowed $n.other $n.wan $n.c1 $n.c2 $n.c3] {
+            checked [ip netns add $name] | ignore
+            $created = ($created | append $name)
+            checked [ip -n $name link set lo up] | ignore
+        }
+        # Test each exclusive create position, not merely a second full install.
+        # A persistent unrelated table and its chain are part of each snapshot.
+        for row in [[$n.c1 ip torii_gateway] [$n.c2 ip torii_input] [$n.c3 ip6 torii_ipv6_block]] {
+            checked [ip netns exec $row.0 nft add table ip unrelated] | ignore
+            checked [ip netns exec $row.0 nft add chain ip unrelated keep] | ignore
+            checked [ip netns exec $row.0 nft add table $row.1 $row.2] | ignore
+            checked [ip netns exec $row.0 nft add chain $row.1 $row.2 keep] | ignore
+            let before = (checked [ip netns exec $row.0 nft list ruleset])
+            let rejected = (do { $preview | ^ip netns exec $row.0 nft -f - } | complete)
+            require (($rejected.exit_code != 0) and ($rejected.stderr | str contains 'File exists')) $"collision ($row.2) was not rejected as existing: ($rejected.stderr)"
+            let after = (checked [ip netns exec $row.0 nft list ruleset])
+            require ($after == $before) $"collision ($row.2) changed the ruleset"
+        }
+        print 'bundle_lab_collision_atomic=passed'
+        checked [ip -n $n.gateway link add eth1 type bridge] | ignore
+        checked [ip -n $n.gateway link set eth1 address 02:00:00:00:01:01] | ignore
+        checked [ip -n $n.gateway link set eth1 up] | ignore
+        link-lan $id 0 $n.gateway $n.allowed
+        link-lan $id 1 $n.gateway $n.other
+        checked [ip -n $n.gateway link add eth0 type veth peer name wc] | ignore
+        checked [ip -n $n.gateway link set wc netns $n.wan] | ignore
+        checked [ip -n $n.gateway link set eth0 address 02:00:00:00:02:01] | ignore
+        checked [ip -n $n.wan link set wc address 02:00:00:00:02:02] | ignore
+        checked [ip -n $n.gateway link set eth0 up] | ignore
+        checked [ip -n $n.wan link set wc up] | ignore
+        checked [ip -n $n.gateway addr add 192.168.10.1/24 dev eth1] | ignore
+        checked [ip -n $n.allowed addr add 192.168.10.2/24 dev eth0] | ignore
+        checked [ip -n $n.other addr add 192.168.10.3/24 dev eth0] | ignore
+        checked [ip -n $n.gateway addr add 198.18.0.1/24 dev eth0] | ignore
+        checked [ip -n $n.wan addr add 198.18.0.2/24 dev wc] | ignore
+        checked [ip -n $n.allowed route add default via 192.168.10.1] | ignore
+        checked [ip -n $n.other route add default via 192.168.10.1] | ignore
+        checked [ip netns exec $n.gateway sysctl -q -w net.ipv4.ip_forward=1] | ignore
+        checked [ip netns exec $n.gateway sysctl -q -w net.ipv6.conf.all.forwarding=1] | ignore
+        checked [ip -n $n.gateway -6 addr add 2001:db8:1::1/64 dev eth1 nodad] | ignore
+        checked [ip -n $n.allowed -6 addr add 2001:db8:1::2/64 dev eth0 nodad] | ignore
+        checked [ip -n $n.gateway -6 addr add 2001:db8:2::1/64 dev eth0 nodad] | ignore
+        checked [ip -n $n.wan -6 addr add 2001:db8:2::2/64 dev wc nodad] | ignore
+        checked [ip -n $n.allowed -6 route add 2001:db8:2::/64 via 2001:db8:1::1] | ignore
+        checked [ip -n $n.wan -6 route add 2001:db8:1::/64 via 2001:db8:2::1] | ignore
+        let lanmac = (checked [ip -n $n.allowed -o link show eth0] | parse -r 'link/ether (?<mac>[0-9a-f:]+)' | get 0.mac)
+        checked [ip -n $n.allowed -6 neigh add 2001:db8:1::1 lladdr 02:00:00:00:01:01 nud permanent dev eth0] | ignore
+        checked [ip -n $n.gateway -6 neigh add 2001:db8:1::2 lladdr $lanmac nud permanent dev eth1] | ignore
+        checked [ip -n $n.wan -6 neigh add 2001:db8:2::1 lladdr 02:00:00:00:02:01 nud permanent dev wc] | ignore
+        checked [ip -n $n.gateway -6 neigh add 2001:db8:2::2 lladdr 02:00:00:00:02:02 nud permanent dev eth0] | ignore
+        checked [ip netns exec $n.gateway nft add table ip unrelated] | ignore
+        checked [ip netns exec $n.gateway nft add chain ip unrelated keep] | ignore
+        let unrelated = (checked [ip netns exec $n.gateway nft list table ip unrelated])
+        $jobs = ($jobs | append (job spawn { ^ip netns exec $n.gateway $fixture serve out+err> $log }))
+        mut ready = false
+        for _ in 0..49 {
+            if ($log | path exists) and ((open --raw $log) | str contains 'input_lab_ready') { $ready = true; break }
+            sleep 100ms
+        }
+        require $ready 'fixed TCP service failed to bind'
+        # Each denial is preceded by a positive control before policy install.
+        tcp-probe $n.allowed $fixture tcp-lan true
+        tcp-probe $n.other $fixture tcp-lan true
+        tcp-probe $n.wan $fixture tcp-wan true
+        checked [ip -n $n.wan route add 192.168.10.0/24 via 198.18.0.1] | ignore
+        ping-probe $n.wan 192.168.10.2 '-4' true
+        checked [ip -n $n.wan route del 192.168.10.0/24 via 198.18.0.1] | ignore
+        ping-probe $n.allowed 2001:db8:1::1 '-6' true
+        ping-probe $n.allowed 2001:db8:2::2 '-6' true
+        let applied = (do { $preview | ^ip netns exec $n.gateway nft -f - } | complete)
+        require ($applied.exit_code == 0) $"bundle install failed: ($applied.stderr)"
+        require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'install changed unrelated table'
+        let before = (checked [ip netns exec $n.gateway nft list ruleset])
+        let second = (do { $preview | ^ip netns exec $n.gateway nft -f - } | complete)
+        require (($second.exit_code != 0) and ($second.stderr | str contains 'File exists')) 'second install did not reject existing table'
+        require ((checked [ip netns exec $n.gateway nft list ruleset]) == $before) 'rejected second install changed ruleset'
+        print 'bundle_lab_first_install=passed'
+        tcp-probe $n.allowed $fixture tcp-lan true
+        tcp-probe $n.other $fixture tcp-lan false
+        tcp-probe $n.wan $fixture tcp-wan false
+        print 'bundle_lab_management=passed'
+        # WAN has no route to LAN: the successful echo reply requires NAT.
+        ping-probe $n.allowed 198.18.0.2 '-4' true
+        # Provide a return route so unsolicited WAN denial is meaningful.
+        checked [ip -n $n.wan route add 192.168.10.0/24 via 198.18.0.1] | ignore
+        ping-probe $n.wan 192.168.10.2 '-4' false
+        print 'bundle_lab_nat_and_wan_denial=passed'
+        ping-probe $n.allowed 2001:db8:1::1 '-6' false
+        ping-probe $n.allowed 2001:db8:2::2 '-6' false
+        print 'bundle_lab_ipv6_block=passed'
+        {ok: true, error: ''}
+    } catch {|err| {ok: false, error: $err.msg} })
+    if not $result.ok and ($log | path exists) { print -e (open --raw $log) }
+    mut failures = []
+    for name in ($created | reverse) {
+        let pids = (do { ^ip netns pids $name } | complete)
+        if $pids.exit_code == 0 {
+            for pid in ($pids.stdout | lines) { do { ^kill -KILL $pid } | complete | ignore }
+        } else { $failures = ($failures | append $"cannot list ($name) processes") }
+        let removed = (do { ^ip netns del $name } | complete)
+        if $removed.exit_code != 0 { $failures = ($failures | append $"cannot delete ($name): ($removed.stderr)") }
+    }
+    for job in $jobs { try { job kill $job } catch { } }
+    let rm_error = (try { rm -rf $dir; '' } catch {|err| $err.msg })
+    if $rm_error != '' { $failures = ($failures | append $rm_error) }
+    if ($failures | is-not-empty) { error make {msg: $"cleanup failed: ($failures | str join '; '); lab error: ($result.error)"} }
+    if not $result.ok { error make {msg: $result.error} }
+    print 'bundle_lab=passed'
+}
+
+def main [--inside] {
+    require (($nu.os-info.name == 'linux') and ($env.GITHUB_ACTIONS? == 'true') and ($env.RUNNER_ENVIRONMENT? == 'github-hosted') and ($env.GITHUB_EVENT_NAME? == 'workflow_dispatch')) 'requires a manually dispatched disposable GitHub Linux VM'
+    let root = ($env.CURRENT_FILE | path dirname | path join .. .. | path expand)
+    cd $root
+    let bundle = ($root | path join target debug examples policy_bundle_lab)
+    let fixture = ($root | path join target debug examples input_namespace_lab)
+    if $inside {
+        require ((^id -u | str trim) == '0') 'requires root inside disposable VM'
+        run-lab $bundle $fixture
+    } else {
+        ^cargo build --locked -p torii-linux --example policy_bundle_lab --example input_namespace_lab
+        ^sudo -n apt-get update -qq
+        ^sudo -n apt-get install -y -qq nftables iproute2 iputils-ping procps
+        ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside
+    }
+}
