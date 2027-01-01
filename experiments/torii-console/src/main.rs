@@ -1,6 +1,8 @@
 //! Read-only Fusuma desktop prototype backed by Torii's actual app catalog.
 
-use fusuma::{Children, Env, Length, Program, Task, Ui, column, scroll, text};
+use fusuma::{Children, Env, Length, Program, Task, Ui, button, column, row, scroll, text};
+
+mod status;
 use fusuma_platform_desktop::{Options, RenderLayer, run};
 use torii::apps::{Catalog, load_catalog};
 
@@ -41,34 +43,87 @@ impl CatalogState {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Message {}
+enum Message {
+    Status,
+    Catalog,
+    Example(status::Example),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Status,
+    Catalog,
+}
+
+#[derive(Debug)]
+struct State {
+    page: Page,
+    catalog: CatalogState,
+    example: status::Example,
+}
 
 #[derive(Debug)]
 struct Console;
 
 impl Program for Console {
-    type State = CatalogState;
+    type State = State;
     type Msg = Message;
 
     fn init() -> Self::State {
-        CatalogState::from_result(load_catalog(None, None))
+        State {
+            page: Page::default(),
+            catalog: CatalogState::from_result(load_catalog(None, None)),
+            example: status::Example::default(),
+        }
     }
 
-    fn update(_state: &mut Self::State, message: Message) -> Task<Message> {
-        match message {}
+    fn update(state: &mut Self::State, message: Message) -> Task<Message> {
+        match message {
+            Message::Status => state.page = Page::Status,
+            Message::Catalog => state.page = Page::Catalog,
+            Message::Example(example) => state.example = example,
+        }
+        Task::none()
     }
 
     fn view<'a>(state: &'a Self::State, _env: &Env) -> impl Children<Message> + 'a {
         (column((
             text("Torii Console").title(),
-            text("Apps catalog · read-only prototype").caption(),
+            text("Read-only prototype · no controller connection").caption(),
             text("Installation, DNS changes and host management are not available."),
-            scroll((catalog_view(state),)).height(Length::Fill(1)),
+            row((
+                button("Gateway status").on_press(Message::Status),
+                button("Apps catalog").on_press(Message::Catalog),
+            ))
+            .gap(8),
+            scroll((page_view(state),)).height(Length::Fill(1)),
         ))
         .padding(20)
         .gap(12)
         .width(Length::Fill(1))
         .height(Length::Fill(1)),)
+    }
+}
+
+fn page_view(state: &State) -> Ui<Message> {
+    match state.page {
+        Page::Catalog => catalog_view(&state.catalog),
+        Page::Status => Ui::column(vec![
+            status::view(state.example),
+            Ui::caption("Choose a simulated example:"),
+            Ui::button(
+                "Missing example",
+                Message::Example(status::Example::Missing),
+            ),
+            Ui::button(
+                "Observation example",
+                Message::Example(status::Example::Available),
+            ),
+            Ui::button("Stale example", Message::Example(status::Example::Stale)),
+            Ui::button("Error example", Message::Example(status::Example::Error)),
+        ])
+        .gap(8),
     }
 }
 
@@ -149,5 +204,31 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("AdGuard Home"))
         );
+    }
+    #[test]
+    fn navigation_selects_only_local_read_only_examples() {
+        use super::{Console, Page, Program, page_view, status::Example};
+        let mut state = Console::init();
+        assert_eq!(state.page, Page::Status);
+        assert_eq!(state.example, Example::Missing);
+        let _ = Console::update(&mut state, Message::Example(Example::Available));
+        let status_view = page_view(&state);
+        assert!(
+            fusuma::doc::built::<Message, _>(&status_view)
+                .texts()
+                .iter()
+                .any(|text| text.contains("SIMULATED EXAMPLES ONLY"))
+        );
+        let _ = Console::update(&mut state, Message::Catalog);
+        assert_eq!(state.page, Page::Catalog);
+        let catalog = page_view(&state);
+        assert!(
+            fusuma::doc::built::<Message, _>(&catalog)
+                .texts()
+                .iter()
+                .any(|text| text.contains("AdGuard Home"))
+        );
+        let _ = Console::update(&mut state, Message::Status);
+        assert_eq!(state.example, Example::Available);
     }
 }
