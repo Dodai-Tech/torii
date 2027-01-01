@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 use std/assert
 use runner.nu *
-use ../ci/incus_lab.nu [guard instance_name fingerprint pinned_fingerprint digest_matches unprivileged_uid_map contains_resource wan_probe_commands ADGUARD_SHA256 IMAGE_FINGERPRINT]
+use ../ci/incus_lab.nu [guard instance_name fingerprint pinned_fingerprint digest_matches unprivileged_uid_map contains_resource wan_probe_commands operation_id operation_wait_succeeded ADGUARD_SHA256 IMAGE_FINGERPRINT]
 use ../ci/forwarding_lab.nu [names sentinel_commands cleanup_commands]
 
 def valid_runner [] {
@@ -81,7 +81,7 @@ def "test coexistence: WAN route and probes stay in fixed namespaces" [] {
 def "test coexistence: check same topology at all lifecycle stages" [] {
     let source = (open --raw ($env.CURRENT_FILE | path dirname | path join .. ci incus_lab.nu))
     let before = ($source | str index-of "incus_forwarding_before_stop=passed")
-    let stop = ($source | str index-of '^sudo -n incus stop $name --force')
+    let stop = ($source | str index-of 'let response = (^sudo -n timeout 30s incus query --raw -X PUT')
     let stopped = ($source | str index-of "incus_forwarding_while_stopped=passed")
     let restart = ($source | str index-of '^sudo -n incus start $name' --end)
     let after = ($source | str index-of "incus_forwarding_after_restart=passed")
@@ -94,8 +94,24 @@ def "test inspection: fixed helper runs only after fixture starts" [] {
     let build = ($source | str index-of '^cargo build --locked -p torii-apps --example incus_inspection_lab')
     let start = ($source | str index-of '^sudo -n incus start $name')
     let inspect = ($source | str index-of '^sudo -n ./target/debug/examples/incus_inspection_lab $env.GITHUB_RUN_ID $env.GITHUB_RUN_ATTEMPT')
-    let stop = ($source | str index-of '^sudo -n incus stop $name --force')
+    let stop = ($source | str index-of 'let response = (^sudo -n timeout 30s incus query --raw -X PUT')
     assert ($build != -1 and $start < $inspect and $inspect < $stop)
+}
+
+def "test operation: accept only exact asynchronous UUID and successful matching wait" [] {
+    let id = "12345678-1234-abcd-0123-123456789abc"
+    let raw = ({type: async, operation: $"/1.0/operations/($id)"} | to json -r)
+    assert equal (operation_id $raw) $id
+    for path in ["/1.0/operations/../etc" "/1.0/operations/12345678-1234-abcd-0123-123456789abC" "/1.0/operations/12345678-1234-abcd-0123-123456789abc?project=x"] {
+        assert ((try { operation_id ({type: async, operation: $path} | to json -r); false } catch { true }))
+    }
+    for input in ["{" '{}' ({type: sync, operation: $"/1.0/operations/($id)"} | to json -r) ('a' | fill -w 16385 -c 'a')] {
+        assert ((try { operation_id $input; false } catch { true }))
+    }
+    assert (operation_wait_succeeded ({type: sync, metadata: {id: $id, status_code: 200}} | to json -r) $id)
+    assert not (operation_wait_succeeded ({type: sync, metadata: {id: other, status_code: 200}} | to json -r) $id)
+    assert not (operation_wait_succeeded ({type: sync, metadata: {id: $id, status_code: 103}} | to json -r) $id)
+    assert not (operation_wait_succeeded "{" $id)
 }
 
 def main [] { run-tests }

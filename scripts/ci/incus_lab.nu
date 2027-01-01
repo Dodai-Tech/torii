@@ -49,6 +49,24 @@ export def pinned_fingerprint [info: string]: nothing -> string {
     $actual
 }
 
+# Only an async response for a canonical operation path from our own fixed PUT.
+export def operation_id [raw: string]: nothing -> string {
+    if ($raw | str length) > 16384 { error make {msg: "operation response too large"} }
+    let response = (try { $raw | from json } catch { error make {msg: "malformed operation response"} })
+    let path = ($response.operation? | default "")
+    if ($response.type? != "async") or (($path | describe) != "string") or not ($path =~ '^/1\.0/operations/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$') {
+        error make {msg: "invalid asynchronous operation path"}
+    }
+    $path | str replace '/1.0/operations/' ''
+}
+
+# Wait responses are point-in-time; validate the same operation reached success.
+export def operation_wait_succeeded [raw: string, id: string]: nothing -> bool {
+    if ($raw | str length) > 16384 { return false }
+    let response = (try { $raw | from json } catch { return false })
+    ($response.type? == "sync") and ($response.metadata.id? == $id) and ($response.metadata.status_code? == 200)
+}
+
 export def digest_matches [actual: string]: nothing -> bool {
     ($actual | str lowercase | str trim) == $ADGUARD_SHA256
 }
@@ -180,7 +198,15 @@ def lab [name: string, temp: string, topology: record] {
     check_dns
     forwarding_checks $topology
     print 'incus_forwarding_before_stop=passed'
-    ^sudo -n incus stop $name --force
+    # The existing stop is issued by the Incus CLI (not Torii). Capture this
+    # exact async response, rather than guessing from the daemon operation list.
+    let response = (^sudo -n timeout 30s incus query --raw -X PUT $"/1.0/instances/($name)/state" -d '{"action":"stop","timeout":0,"force":true}')
+    let operation = (operation_id $response)
+    # Completed operations are retained only briefly; inspect immediately and
+    # fail the lab if the daemon has already removed it. No retry or inference.
+    ^sudo -n timeout 10s ./target/debug/examples/incus_inspection_lab $env.GITHUB_RUN_ID $env.GITHUB_RUN_ATTEMPT $operation
+    let waited = (^sudo -n timeout 35s incus query --raw $"/1.0/operations/($operation)/wait?timeout=30")
+    if not (operation_wait_succeeded $waited $operation) { error make {msg: "stop operation did not report success"} }
     let stopped = (do { ^dig +short +tries=1 +time=2 $"@($APP_ADDRESS)" fixture.torii.test A } | complete)
     if $stopped.exit_code == 0 { error make {msg: "DNS unexpectedly answered after container stop"} }
     forwarding_checks $topology
