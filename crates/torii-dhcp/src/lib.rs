@@ -6,6 +6,9 @@ pub mod dhcp;
 pub mod dhcp_runtime;
 pub mod dhcp_session;
 pub mod dhcp_wire;
+#[cfg(unix)]
+/// Conservative fresh-start fencing for in-memory LAN sessions.
+pub mod fenced_sessions;
 #[cfg(target_os = "linux")]
 pub mod linux_transport;
 

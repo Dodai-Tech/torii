@@ -160,6 +160,11 @@ impl SessionHandoff {
 }
 
 impl Sessions {
+    #[cfg(unix)]
+    pub(crate) fn is_pristine(&self) -> bool {
+        self.last_now.is_none() && self.entries.is_empty()
+    }
+
     /// Create an empty session store with no reservations.
     ///
     /// # Errors
