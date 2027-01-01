@@ -198,10 +198,47 @@ def run-lab [server: string] {
         for _ in 0..79 { if ((open --raw $same_log) | str contains 'dhcp_lab_same_boot_shutdown=passed') { $same_stopped = true; break }; sleep 100ms }
         require $same_stopped 'same-boot service did not shut down'
 
+        # Two separate previously unused pools and fence directories. The fixed
+        # helper builds each TOML from a real offline preview, then checks the
+        # rendered configuration's NetworkOptions equal the preview result.
+        # The previous service is fully reaped before each new service starts.
+        let preview = ($server | path dirname | path join dns_rollout_fixture)
+        for phase in [adopt withdraw] {
+            let phase_config = ($dir | path join $'dns-($phase).toml')
+            let phase_stop = ($dir | path join $'dns-($phase).stop')
+            let phase_fence = ($dir | path join $'dns-($phase).fence')
+            let phase_log = ($dir | path join $'dns-($phase).log')
+            let phase_result = ($dir | path join $'dns-($phase).result')
+            checked [$preview $'--($phase)'] | save $phase_config
+            checked [ip -n $names.lan addr flush dev eth0] | ignore
+            $jobs = ($jobs | append (job spawn { ^ip netns exec $names.gateway $server --disposable-ci-supervise $phase_config $phase_stop $phase_fence out+err> $phase_log }))
+            mut phase_ready = false
+            for _ in 0..79 {
+                if ($phase_log | path exists) and ((open --raw $phase_log) | str contains 'experimental LAN DHCP on eth1 (stdin byte or EOF stops)') { $phase_ready = true; break }
+                sleep 100ms
+            }
+            require $phase_ready $'($phase) foreground service did not start'
+            let acquired = (with-env {TORII_DHCP_RESULT: $phase_result} {
+                do { ^ip netns exec $names.lan timeout 15s busybox udhcpc -f -q -n -t 5 -T 2 -B -C -i eth0 -s $hook } | complete
+            })
+            require ($acquired.exit_code == 0) $'($phase) client failed: ($acquired.stdout) ($acquired.stderr)'
+            require ($phase_result | path exists) $'($phase) bound callback missing'
+            let expected = (if $phase == 'adopt' { '192.168.10.31|255.255.255.0|192.168.10.1|192.168.10.1' } else { '192.168.10.32|255.255.255.0|192.168.10.1|192.168.10.53 192.168.10.54' })
+            require ((open --raw $phase_result | str trim) == $expected) $'($phase) foreground DHCP DNS options differ from preview'
+            '' | save $phase_stop
+            mut phase_stopped = false
+            for _ in 0..79 {
+                if ((open --raw $phase_log) | str contains 'dhcp_lab_foreground_shutdown=passed') { $phase_stopped = true; break }
+                sleep 100ms
+            }
+            require $phase_stopped $'($phase) foreground service did not shut down'
+            print $'dhcp_lab_dns_preview_($phase)=passed'
+        }
+
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {
-        for file in [$log $client $wrong_capture $same_log] { if ($file | path exists) { print -e (open --raw $file) } }
+        for file in [$log $client $wrong_capture $same_log ($dir | path join 'dns-adopt.log') ($dir | path join 'dns-withdraw.log')] { if ($file | path exists) { print -e (open --raw $file) } }
     }
     mut failures = []
     for name in ($created | reverse) {
@@ -231,6 +268,7 @@ def main [--inside, --server: string] {
     } else {
         ^cargo test --locked -p torii-dhcp --lib same_boot_store::tests
         ^cargo build --locked -p torii-dhcp --example dhcp_namespace_lab --bin torii-lan-dhcp
+        ^cargo build --locked -p torii --example dns_rollout_fixture
         ^sudo -n apt-get update -qq
         ^sudo -n apt-get install -y -qq busybox tcpdump
         let binary = ($root | path join target debug examples dhcp_namespace_lab)
