@@ -2,16 +2,12 @@
 
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::{self, Write};
-    use std::net::Ipv4Addr;
-    use std::time::Instant;
-    use torii_dhcp::dhcp::Pool;
-    use torii_dhcp::dhcp_session::{Sessions, Settings};
-    use torii_dhcp::dhcp_wire::NetworkOptions;
-    use torii_dhcp::linux_transport::{LinuxTransport, Outcome};
+    use std::io;
 
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if !(args == ["--disposable-ci-vm"] || args == ["--disposable-ci-client"])
+    let mode = args.first().map(String::as_str);
+    if !(matches!(mode, Some("--disposable-ci-client")) && args.len() == 1
+        || matches!(mode, Some("--disposable-ci-supervise")) && args.len() == 3)
         || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
         || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
         || std::env::var("GITHUB_EVENT_NAME").as_deref() != Ok("workflow_dispatch")
@@ -22,33 +18,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    if args == ["--disposable-ci-client"] {
-        return broadcast_rebind();
+    if mode == Some("--disposable-ci-client") {
+        broadcast_rebind()
+    } else {
+        supervise(&args[1], &args[2])
     }
-    let source = include_str!("../../torii-config/assets/gateway.toml");
-    let config = torii_config::parse_config(source).map_err(io::Error::other)?;
-    let pool = Pool::from_gateway(
-        &config,
-        Ipv4Addr::new(192, 168, 10, 20),
-        Ipv4Addr::new(192, 168, 10, 30),
-    )?;
-    let settings = Settings {
-        server: Ipv4Addr::new(192, 168, 10, 1),
-        capacity: 11,
-        offer_seconds: 30,
-        lease_seconds: 600,
-    };
-    let options = NetworkOptions::from_gateway(&config, &[Ipv4Addr::new(192, 168, 10, 53)])?;
-    let sessions = Sessions::with_network(pool, settings, options)?;
-    let mut server = LinuxTransport::bind(&config, sessions)?;
-    println!("dhcp_lab_ready");
-    io::stdout().flush()?;
-    let start = Instant::now();
+}
+
+// The supervisor starts only the sibling torii-lan-dhcp executable, holds its
+// stdin open, and requests graceful shutdown when the fixed fixture signals it.
+// A deadline and kill/reap fallback keep failure handling bounded.
+#[cfg(target_os = "linux")]
+fn supervise(config: &str, stop: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{self, Write};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let executable = std::env::current_exe()?;
+    let bin = executable
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("missing target directory"))?
+        .join("torii-lan-dhcp");
+    let mut child = Command::new(bin)
+        .arg(config)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        if server.receive_once(start.elapsed().as_secs())? == Outcome::Replied {
-            println!("dhcp_lab_reply");
-            io::stdout().flush()?;
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!("DHCP service exited early: {status}")).into());
         }
+        if Path::new(stop).exists() {
+            let mut input = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("stdin unavailable"))?;
+            input.write_all(b"s")?;
+            drop(input);
+            let shutdown_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < shutdown_deadline {
+                if let Some(status) = child.try_wait()? {
+                    if !status.success() {
+                        return Err(
+                            io::Error::other(format!("DHCP service shutdown: {status}")).into()
+                        );
+                    }
+                    println!("dhcp_lab_foreground_shutdown=passed");
+                    io::stdout().flush()?;
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::other("DHCP service did not shut down").into());
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::other("DHCP lab supervisor timed out").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

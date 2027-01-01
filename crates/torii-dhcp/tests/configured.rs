@@ -142,3 +142,17 @@ fn maximum_client_id_and_gateway_inside_pool_are_supported()
     assert_eq!(&offer[16..20], &[192, 168, 10, 4]);
     Ok(())
 }
+
+#[test]
+fn hosted_foreground_fixture_config_constructs_the_expected_offer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config =
+        torii_config::parse_config(include_str!("../../../scripts/ci/fixtures/dhcp-lab.toml"))?;
+    let mut sessions = configured::sessions(&config)?.ok_or("missing sessions")?;
+    let offer = sessions
+        .handle(&packet(9, None), 0)?
+        .ok_or("missing offer")?;
+    assert_eq!(&offer[16..20], &[192, 168, 10, 20]);
+    assert!(offer.windows(6).any(|s| s == [6, 4, 192, 168, 10, 53]));
+    Ok(())
+}

@@ -35,6 +35,10 @@ def run-lab [server: string] {
     let dir = (checked [mktemp -d /tmp/torii-dhcp.XXXXXXXX] | str trim)
     let log = ($dir | path join server.log)
     let client = ($dir | path join client.log)
+    let wrong_capture = ($dir | path join wrong-capture.log)
+    # Fixed operator TOML, validated by the foreground binary before binding.
+    let config = ($env.CURRENT_FILE | path dirname | path join fixtures dhcp-lab.toml | path expand)
+    let stop = ($dir | path join stop)
     let result_file = ($dir | path join result)
     let renew_file = ($dir | path join renewal)
     let client_pid = ($dir | path join client.pid)
@@ -55,17 +59,26 @@ def run-lab [server: string] {
         make-link $id 1 $names.gateway $names.other eth2
         checked [ip -n $names.gateway addr add 192.168.10.1/24 dev eth1] | ignore
         checked [ip -n $names.gateway addr add 192.168.11.1/24 dev eth2] | ignore
-        $jobs = ($jobs | append (job spawn { ^ip netns exec $names.gateway $server --disposable-ci-vm out+err> $log }))
+        $jobs = ($jobs | append (job spawn { ^ip netns exec $names.gateway $server --disposable-ci-supervise $config $stop out+err> $log }))
         mut ready = false
         for _ in 0..49 {
-            if ($log | path exists) and ((open --raw $log) | str contains 'dhcp_lab_ready') { $ready = true; break }
+            if ($log | path exists) and ((open --raw $log) | str contains 'experimental LAN DHCP on eth1 (stdin byte or EOF stops)') { $ready = true; break }
             sleep 100ms
         }
         require $ready 'DHCP server failed to start'
+        $jobs = ($jobs | append (job spawn {
+            ^ip netns exec $names.other timeout 10s tcpdump -l -n -i eth0 'udp and src port 67 and dst port 68' out+err> $wrong_capture
+        }))
+        mut capture_ready = false
+        for _ in 0..49 {
+            if ($wrong_capture | path exists) and ((open --raw $wrong_capture) | str contains 'listening on eth0') { $capture_ready = true; break }
+            sleep 100ms
+        }
+        require $capture_ready 'wrong-interface capture did not start'
         let wrong = (with-env {TORII_DHCP_RESULT: $result_file} { do { ^ip netns exec $names.other timeout 6s busybox udhcpc -f -q -n -t 2 -T 1 -B -i eth0 -s $hook } | complete })
         require ($wrong.exit_code != 0) 'unrelated interface acquired a lease'
         require (not ($result_file | path exists)) 'unrelated interface received a bound callback'
-        require (not ((open --raw $log) | str contains 'dhcp_lab_reply')) 'server responded on unrelated interface'
+        require (not ((open --raw $wrong_capture) | str contains ' > ')) 'unrelated interface received a DHCP server datagram'
         print 'dhcp_lab_other_interface_denied=passed'
         $jobs = ($jobs | append (job spawn {
             with-env {TORII_DHCP_RESULT: $result_file, TORII_DHCP_RENEW: $renew_file} {
@@ -80,7 +93,6 @@ def run-lab [server: string] {
         require $bound 'real DHCP client did not obtain a lease'
         let lease = (open --raw $result_file | str trim)
         require ($lease == '192.168.10.20|255.255.255.0|192.168.10.1|192.168.10.53') $"unexpected DHCP client options: ($lease)"
-        require (((open --raw $log | split row 'dhcp_lab_reply' | length) - 1) >= 2) 'server did not send OFFER and ACK'
         print 'dhcp_lab_client_offer_ack_options=passed'
         # udhcpc documents SIGUSR1 as an immediate renew request. The client
         # has configured its address and unicasts to the selected server.
@@ -94,21 +106,28 @@ def run-lab [server: string] {
         }
         require $renewed 'real DHCP client did not renew'
         require ((open --raw $renew_file | str trim) == $lease) 'renewal options differ'
-        require (((open --raw $log | split row 'dhcp_lab_reply' | length) - 1) >= 3) 'server did not send renewal ACK'
         print 'dhcp_lab_client_unicast_renewal=passed'
         # Stop the real client without releasing its lease. The fixed client
         # reuses its MAC-only identity and sends a broadcast bound REQUEST.
         checked [kill -TERM $pid] | ignore
         sleep 1sec
-        let before = (((open --raw $log) | split row 'dhcp_lab_reply' | length) - 1)
         let rebind = (checked [ip netns exec $names.lan $server --disposable-ci-client])
         require ($rebind | str contains 'dhcp_lab_synthetic_broadcast_rebind=passed') 'synthetic rebinding ACK missing'
-        require ((((open --raw $log) | split row 'dhcp_lab_reply' | length) - 1) > $before) 'server did not send rebinding ACK'
         print 'dhcp_lab_broadcast_rebind=passed'
+        # The supervisor writes one byte to the real foreground service's stdin
+        # and requires a successful exit; wait is bounded even on failure.
+        '' | save $stop
+        mut stopped = false
+        for _ in 0..79 {
+            if ((open --raw $log) | str contains 'dhcp_lab_foreground_shutdown=passed') { $stopped = true; break }
+            sleep 100ms
+        }
+        require $stopped 'foreground DHCP service did not shut down cleanly'
+        print 'dhcp_lab_foreground_service=passed'
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {
-        for file in [$log $client] { if ($file | path exists) { print -e (open --raw $file) } }
+        for file in [$log $client $wrong_capture] { if ($file | path exists) { print -e (open --raw $file) } }
     }
     mut failures = []
     for name in ($created | reverse) {
@@ -136,9 +155,9 @@ def main [--inside, --server: string] {
         require ($server != null) 'requires prebuilt fixture binary'
         run-lab $server
     } else {
-        ^cargo build --locked -p torii-dhcp --example dhcp_namespace_lab
+        ^cargo build --locked -p torii-dhcp --example dhcp_namespace_lab --bin torii-lan-dhcp
         ^sudo -n apt-get update -qq
-        ^sudo -n apt-get install -y -qq busybox
+        ^sudo -n apt-get install -y -qq busybox tcpdump
         let binary = ($root | path join target debug examples dhcp_namespace_lab)
         ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --server $binary
     }

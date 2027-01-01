@@ -1,0 +1,21 @@
+# Desired state only. Torii does not apply or inspect network configuration yet.
+[wan]
+interface = "eth0"
+address = "dhcp"
+
+[lan]
+interface = "eth1"
+address = "192.168.10.1"
+prefix = 24
+
+[firewall]
+wan_ingress = "deny"
+
+# Fixed disposable namespace fixture only.
+[lan.dhcp]
+pool_start = "192.168.10.20"
+pool_end = "192.168.10.30"
+dns = ["192.168.10.53"]
+capacity = 11
+offer_seconds = 30
+lease_seconds = 600
