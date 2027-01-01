@@ -223,8 +223,9 @@ impl LoopbackHarness {
     /// Receive at most one datagram, then reply to its loopback sender.
     ///
     /// A buffer one byte larger than the codec limit detects oversized
-    /// datagrams even when the OS truncates them. A send failure occurs after
-    /// the in-memory offer or lease is updated; callers must not treat a
+    /// datagrams even when the OS truncates them. Windows reports an oversized
+    /// datagram as WSAEMSGSIZE instead; that datagram is also dropped. A send
+    /// failure occurs after the in-memory offer or lease is updated; callers must not treat a
     /// successful state update as proof that the client received the reply.
     /// This blocks until a datagram arrives or the socket reports an error.
     ///
@@ -232,7 +233,16 @@ impl LoopbackHarness {
     /// Propagates socket errors and non-packet session errors.
     pub fn receive_once(&mut self, now: u64) -> io::Result<LoopbackOutcome> {
         let mut bytes = [0; MAX_PACKET_BYTES + 1];
-        let (len, peer) = self.socket.recv_from(&mut bytes)?;
+        let (len, peer) = match self.socket.recv_from(&mut bytes) {
+            Ok(received) => received,
+            // Winsock discards the excess bytes and reports WSAEMSGSIZE instead
+            // of returning the truncated length, unlike POSIX datagram sockets.
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(10040) => {
+                return Ok(LoopbackOutcome::Dropped);
+            }
+            Err(error) => return Err(error),
+        };
         let SocketAddr::V4(peer) = peer else {
             return Ok(LoopbackOutcome::Dropped);
         };
@@ -272,6 +282,31 @@ mod ingress_tests {
         p[236..240].copy_from_slice(&[99, 130, 83, 99]);
         p.extend_from_slice(options);
         p
+    }
+
+    #[test]
+    fn loopback_propagates_unrelated_socket_errors() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::dhcp::Pool;
+        use crate::dhcp_session::Settings;
+        let config =
+            torii_config::parse_config(include_str!("../../torii-config/assets/gateway.toml"))?;
+        let address = Ipv4Addr::new(192, 168, 10, 2);
+        let sessions = Sessions::new(
+            Pool::from_gateway(&config, address, address)?,
+            Settings {
+                server: Ipv4Addr::new(192, 168, 10, 1),
+                capacity: 1,
+                offer_seconds: 10,
+                lease_seconds: 60,
+            },
+        )?;
+        let mut harness = LoopbackHarness::bind(0, sessions)?;
+        harness.socket.set_nonblocking(true)?;
+        assert_eq!(
+            harness.receive_once(0).expect_err("empty socket").kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
     }
 
     #[test]

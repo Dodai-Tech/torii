@@ -121,8 +121,16 @@ fn socket_harness_replies_only_on_unprivileged_loopback() -> Result<(), Box<dyn 
     let (len, _) = client.recv_from(&mut response)?;
     assert!(len >= 300);
     assert_eq!(response[242], 5);
-    client.send_to(&[0; MAX_PACKET_BYTES + 10], server.local_addr()?)?;
-    assert_eq!(server.receive_once(2)?, LoopbackOutcome::Dropped);
+    for len in [MAX_PACKET_BYTES + 1, MAX_PACKET_BYTES + 10] {
+        client.send_to(&vec![0; len], server.local_addr()?)?;
+        assert_eq!(server.receive_once(2)?, LoopbackOutcome::Dropped);
+    }
+    // Oversized input must not poison the socket or mutate the session clock.
+    let mut next_client = request(&[53, 1, 1, 255]);
+    next_client[33] = 2;
+    client.send_to(&next_client, server.local_addr()?)?;
+    assert_eq!(server.receive_once(1)?, LoopbackOutcome::Replied);
+    client.recv_from(&mut response)?;
     client.send_to(&request(&[53, 1, 1, 255]), server.local_addr()?)?;
     assert_eq!(
         server.receive_once(0).expect_err("clock regression").kind(),
