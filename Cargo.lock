@@ -1009,6 +1009,8 @@ dependencies = [
  "prost",
  "rcgen",
  "rustls",
+ "serde",
+ "toml",
  "torii-protocol",
 ]
 

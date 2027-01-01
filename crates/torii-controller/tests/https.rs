@@ -258,3 +258,173 @@ fn incomplete_authenticated_request_has_absolute_deadline() {
     assert!(server.join().expect("server").is_err());
     assert!(start.elapsed() < Duration::from_secs(7));
 }
+
+#[test]
+fn loopback_service_serves_and_shuts_down() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use torii_controller::service::StatusService;
+
+    let (endpoint, client) = pair(true, true);
+    let service =
+        StatusService::bind("127.0.0.1:0".parse().expect("address"), 2, endpoint).expect("bind");
+    let address = service.local_addr().expect("address");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&shutdown);
+    let worker = thread::spawn(move || service.run(&signal));
+    let socket = TcpStream::connect(address).expect("connect");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .expect("timeout");
+    let tls = ClientConnection::new(
+        Arc::new(client),
+        ServerName::try_from("localhost").expect("name"),
+    )
+    .expect("TLS");
+    let mut tls = StreamOwned::new(tls, socket);
+    tls.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("request");
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).expect("response");
+    assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+    shutdown.store(true, Ordering::Release);
+    worker.join().expect("worker").expect("service");
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
+fn service_rejects_non_loopback_and_bad_worker_limit() {
+    use torii_controller::service::StatusService;
+    for (address, count) in [("0.0.0.0:0", 1), ("127.0.0.1:0", 0), ("127.0.0.1:0", 33)] {
+        let (endpoint, _) = pair(true, true);
+        assert_eq!(
+            StatusService::bind(address.parse().expect("address"), count, endpoint)
+                .expect_err("rejected")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[test]
+fn service_drops_excess_and_drains_existing_connection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use torii_controller::service::StatusService;
+    let (endpoint, client) = pair(true, true);
+    let service =
+        StatusService::bind("127.0.0.1:0".parse().expect("address"), 1, endpoint).expect("bind");
+    let address = service.local_addr().expect("address");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&shutdown);
+    let worker = thread::spawn(move || service.run(&signal));
+    let mut socket = TcpStream::connect(address).expect("first client");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .expect("timeout");
+    let mut conn = ClientConnection::new(
+        Arc::new(client),
+        ServerName::try_from("localhost").expect("name"),
+    )
+    .expect("TLS");
+    while conn.is_handshaking() {
+        conn.complete_io(&mut socket).expect("handshake");
+    }
+    let mut excess = TcpStream::connect(address).expect("excess client");
+    excess
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let mut byte = [0];
+    let outcome = excess.read(&mut byte);
+    assert!(
+        matches!(outcome, Ok(0))
+            || outcome.is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset)
+    );
+    let start = Instant::now();
+    shutdown.store(true, Ordering::Release);
+    worker.join().expect("worker").expect("service");
+    assert!(start.elapsed() < Duration::from_secs(8));
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
+fn configured_binary_runs_localhost_mtls_and_stops_on_stdin() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ca = authority();
+    let (cert, key) = leaf(&ca, ExtendedKeyUsagePurpose::ServerAuth);
+    let (client_cert, client_key) = leaf(&ca, ExtendedKeyUsagePurpose::ClientAuth);
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).expect("root");
+    let client = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("versions")
+    .with_root_certificates(roots)
+    .with_client_auth_cert(vec![client_cert], client_key)
+    .expect("client auth");
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!("torii-status-{}-{id}", std::process::id()));
+    std::fs::create_dir(&directory).expect("tempdir");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    std::fs::write(directory.join("cert.der"), cert.as_ref()).expect("cert");
+    std::fs::write(directory.join("key.der"), key.secret_der()).expect("key");
+    std::fs::write(directory.join("ca.der"), ca.cert.der().as_ref()).expect("ca");
+    let status = GatewayStatus {
+        gateway_id: "binary-test".into(),
+        ..Default::default()
+    };
+    std::fs::write(directory.join("snapshot.pb"), status.encode_to_vec()).expect("status");
+    let path = |name| directory.join(name).display().to_string();
+    let config = format!(
+        "listen = '127.0.0.1:0'\nmax_workers = 2\nserver_cert_der = '{}'\nserver_key_pkcs8_der = '{}'\nclient_ca_der = ['{}']\nsnapshot_protobuf = '{}'\n",
+        path("cert.der"),
+        path("key.der"),
+        path("ca.der"),
+        path("snapshot.pb")
+    );
+    let config_path = directory.join("config.toml");
+    std::fs::write(&config_path, config).expect("config");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torii-status"))
+        .arg(config_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("listen line");
+    let address = line.split_whitespace().nth(2).expect("listen address");
+    let socket = TcpStream::connect(address).expect("connect");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .expect("timeout");
+    let connection = ClientConnection::new(
+        Arc::new(client),
+        ServerName::try_from("localhost").expect("name"),
+    )
+    .expect("TLS");
+    let mut tls = StreamOwned::new(connection, socket);
+    tls.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("request");
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).expect("response");
+    assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"\n")
+        .expect("stop");
+    assert!(child.wait().expect("wait").success());
+}

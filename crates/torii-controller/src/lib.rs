@@ -1,7 +1,7 @@
 //! Explicit, bounded, single-connection HTTPS status responder.
 //!
-//! This library never binds or accepts a socket. The caller must implement
-//! admission control, own the listener and supply a trustworthy snapshot.
+//! `StatusEndpoint` handles one caller-accepted connection; the optional
+//! `service` module adds an explicit loopback-only bounded listener.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -192,3 +192,6 @@ impl Write for DeadlineStream {
         self.stream.flush()
     }
 }
+
+/// Opt-in loopback listener with bounded connection admission.
+pub mod service;
