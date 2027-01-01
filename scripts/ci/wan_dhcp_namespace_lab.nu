@@ -12,7 +12,7 @@ def require [condition: bool, message: string] {
 }
 
 def await-marker [file: string, marker: string, message: string] {
-    for _ in 0..199 {
+    for _ in 0..299 {
         if ($file | path exists) and ((open --raw $file) | str contains $marker) { return }
         sleep 100ms
     }
@@ -29,6 +29,8 @@ def run-lab [fixture: string] {
     let server_log = ($dir | path join server.log)
     let client_log = ($dir | path join client.log)
     let capture = ($dir | path join capture.log)
+    let acquisition_capture = ($dir | path join acquisition.log)
+    let socket_trace = ($dir | path join socket.trace)
     let assigned = ($dir | path join assigned)
     let leases = ($dir | path join leases)
     mut created = []
@@ -64,8 +66,15 @@ def run-lab [fixture: string] {
             ^ip netns exec $server tcpdump -l -n -i eth0 -c 1 'udp and src host 198.18.0.20 and dst host 198.18.0.1 and dst port 67' out+err> $capture
         }))
         await-marker $capture 'listening on eth0' 'tcpdump did not start'
+        # Fixed synthetic fixture traffic only. Capture both directions at the
+        # client to distinguish server transmission from veth delivery; successful
+        # socket calls include IP_PKTINFO and source metadata for admission diagnosis.
         $jobs = ($jobs | append (job spawn {
-            ^ip netns exec $client $fixture --disposable-ci-vm $assigned out+err> $client_log
+            ^ip netns exec $client tcpdump -l -n -e -vv -i eth0 -c 16 'udp and (port 67 or 68)' out+err> $acquisition_capture
+        }))
+        await-marker $acquisition_capture 'listening on eth0' 'client tcpdump did not start'
+        $jobs = ($jobs | append (job spawn {
+            ^ip netns exec $client strace -qq -e trace=recvmsg,sendmsg -e status=successful -s 64 -o $socket_trace $fixture --disposable-ci-vm $assigned out+err> $client_log
         }))
         await-marker $client_log 'wan_lab_acquired_preaddress=passed' 'pre-address DHCP acquisition failed'
         require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'acquisition unexpectedly configured an address'
@@ -80,7 +89,19 @@ def run-lab [fixture: string] {
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {
-        for file in [$server_log $client_log $capture] { if ($file | path exists) { print -e (open --raw $file) } }
+        for file in [$server_log $client_log $capture $acquisition_capture $socket_trace] { if ($file | path exists) { print -e (open --raw $file) } }
+        if $client in $created {
+            # Diagnose reverse-path filtering without weakening it or changing routes.
+            for command in [
+                [ip -n $client -4 route show table all]
+                [ip -n $client -4 route get 198.18.0.1]
+                [ip netns exec $client cat /proc/sys/net/ipv4/conf/all/rp_filter]
+                [ip netns exec $client cat /proc/sys/net/ipv4/conf/eth0/rp_filter]
+            ] {
+                let diag = (do { run-external $command.0 ...($command | skip 1) } | complete)
+                print -e $"diagnostic ($command | str join ' '): ($diag.stdout) ($diag.stderr)"
+            }
+        }
     }
     mut failures = []
     for name in ($created | reverse) {
@@ -114,7 +135,7 @@ def main [--inside, --fixture: string] {
     } else {
         ^cargo build --locked -p torii-dhcp --example wan_namespace_lab
         ^sudo -n apt-get update -qq
-        ^sudo -n apt-get install -y -qq dnsmasq-base tcpdump
+        ^sudo -n apt-get install -y -qq dnsmasq-base tcpdump strace
         let binary = ($root | path join target debug examples wan_namespace_lab)
         ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --fixture $binary
     }

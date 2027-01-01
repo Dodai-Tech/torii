@@ -26,9 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let assigned = Path::new(&args[1]);
     let mut socket = WanSocket::bind("eth0", [0x02, 0x54, 0x00, 0x12, 0x34, 0x56])?;
     socket.start(0, [0x12, 0x34, 0x56, 0x78])?;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(25);
     let first = loop {
-        if let Some(Event::Lease(lease)) = socket.receive_once(0)? {
+        // Drive the adapter even when no datagram is received. In particular,
+        // initial DISCOVER/REQUEST loss must trigger its bounded backoff.
+        let now = start.elapsed().as_secs();
+        socket.tick(now, [0x87, 0x65, 0x43, 0x21])?;
+        if let Some(Event::Lease(lease)) = socket.receive_once(now)? {
             break lease;
         }
         if Instant::now() >= deadline {

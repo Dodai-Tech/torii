@@ -103,3 +103,21 @@ fn expiry_is_not_hidden_by_retry_backoff() -> Result<(), Box<dyn std::error::Err
     assert!(matches!(a.tick(83, [5, 6, 7, 8])?, Some(Event::Expired)));
     Ok(())
 }
+
+#[test]
+fn lost_discover_and_selecting_request_can_be_retransmitted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut adapter = Adapter::new(MAC, 5)?;
+    let first = adapter.start(0, XID)?;
+    // The first outbound DISCOVER is lost. Polling emits the same transaction.
+    assert_eq!(adapter.tick(1, XID)?, Some(first));
+    let request = adapter.receive(2, &packet(2, XID), ingress())?;
+    assert!(matches!(request, Some(Event::Send { .. })));
+    // A lost selecting REQUEST is likewise retried; the ACK remains valid.
+    assert_eq!(adapter.tick(3, XID)?, request);
+    assert!(matches!(
+        adapter.receive(4, &packet(5, XID), ingress())?,
+        Some(Event::Lease(_))
+    ));
+    Ok(())
+}
