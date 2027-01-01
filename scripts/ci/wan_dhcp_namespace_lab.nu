@@ -24,6 +24,20 @@ export def matching-lease-count [log: string] {
     $log | lines | where {|line| $line | str starts-with 'lease address=198.18.0.20 netmask=255.255.255.0 router=198.18.0.1 dns=198.18.0.53 server=198.18.0.1 renew_in=' } | length
 }
 
+# Select the actual ordered supervisor records, never synthesize lease contents.
+export def reconciliation-records [log: string] {
+    let rows = ($log | lines | enumerate)
+    let startups = ($rows | where {|row| $row.item == 'withdraw reason=startup' })
+    let leases = ($rows | where {|row| (matching-lease-count $row.item) == 1 })
+    let shutdowns = ($rows | where {|row| $row.item == 'withdraw reason=shutdown' })
+    require (($startups | length) == 1 and ($leases | length) >= 1 and ($shutdowns | length) == 1) 'missing or duplicate supervisor records'
+    let start = ($startups | first)
+    let lease = ($leases | first)
+    let stop = ($shutdowns | first)
+    require ($start.index < $lease.index and $lease.index < $stop.index) 'supervisor records out of order'
+    [$start.item $lease.item $stop.item] | str join "\n"
+}
+
 def await-leases [file: string, count: int, iterations: int] {
     for _ in 1..$iterations {
         if ($file | path exists) and ((matching-lease-count (open --raw $file)) >= $count) { return }
@@ -134,6 +148,19 @@ def run-lab [fixture: string] {
         await-marker $foreground_log 'wan_lab_foreground_shutdown=passed' 'foreground WAN service did not shut down cleanly'
         require ((open --raw $foreground_log) | str contains 'withdraw reason=shutdown') 'shutdown withdrawal missing'
         print 'wan_lab_foreground_stdin_eof=passed'
+        # Feed exact captured supervisor records to a fixed in-namespace executor.
+        # Preserve a distinct address and route across both withdrawal paths.
+        checked [ip -n $client addr del 198.18.0.20/24 dev eth0] | ignore
+        checked [ip -n $client addr add 203.0.113.5/32 dev lo] | ignore
+        checked [ip -n $client route add blackhole 203.0.113.0/24 table 101] | ignore
+        let records = (reconciliation-records (open --raw $foreground_log))
+        let reconcile = ($fixture | path dirname | path join wan_reconcile_lab)
+        let reconciled = (do { $records | ^ip netns exec $client $reconcile --disposable-ci-vm } | complete)
+        if $reconciled.exit_code != 0 { error make {msg: $"WAN reconcile fixture failed: ($reconciled.stderr)"} }
+        for marker in ['wan_reconcile_apply=passed' 'wan_reconcile_expiry=passed' 'wan_reconcile_eof_withdrawal=passed'] {
+            require ($reconciled.stdout | str contains $marker) $"missing ($marker)"
+            print $marker
+        }
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {
@@ -181,7 +208,7 @@ def main [--inside, --fixture: string] {
         require ($fixture != null) 'requires prebuilt fixture binary'
         run-lab $fixture
     } else {
-        ^cargo build --locked -p torii-dhcp --example wan_namespace_lab --bin torii-wan-dhcp
+        ^cargo build --locked -p torii-dhcp --example wan_namespace_lab --example wan_reconcile_lab --bin torii-wan-dhcp
         ^sudo -n apt-get update -qq
         ^sudo -n apt-get install -y -qq dnsmasq-base tcpdump strace ethtool
         let binary = ($root | path join target debug examples wan_namespace_lab)
