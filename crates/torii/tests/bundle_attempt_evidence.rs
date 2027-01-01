@@ -2,7 +2,7 @@
 //! Offline bundle fixtures and attempt evidence across observer process restarts.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -11,7 +11,7 @@ use torii_gateway::recovery::Journal;
 use torii_gateway::uncertain::{
     Attempt, Classification, OwnedPolicy, Quiescence, UncertainSubmission, persistence::AttemptFile,
 };
-use torii_linux::{input_policy::InputPolicy, policy_bundle, policy_update};
+use torii_linux::{input_policy::InputPolicy, policy_bundle, policy_evidence, policy_update};
 
 const CONFIG: &str = include_str!("../../../examples/gateway.toml");
 const ATTEMPT: Attempt = Attempt {
@@ -49,15 +49,33 @@ impl Drop for TestDir {
     }
 }
 
-// Fixed ordering and length-prefix framing prevent ambiguous concatenation.
-fn evidence(tables: &[&str; 3]) -> io::Result<OwnedPolicy> {
-    let mut bytes = Vec::new();
-    for table in tables {
-        let len = u32::try_from(table.len()).map_err(io::Error::other)?;
-        bytes.write_all(&len.to_be_bytes())?;
-        bytes.write_all(table.as_bytes())?;
-    }
-    OwnedPolicy::new(bytes)
+const BINDING: policy_evidence::Binding = policy_evidence::Binding {
+    baseline_revision: 10,
+    candidate_revision: 11,
+    epoch: ATTEMPT.epoch,
+    sequence: ATTEMPT.sequence,
+};
+fn tables<'a>(listings: &'a [&str; 3]) -> [policy_evidence::Table<'a>; 3] {
+    [
+        policy_evidence::Table {
+            family: "ip",
+            name: "torii_gateway",
+            listing: listings[0],
+        },
+        policy_evidence::Table {
+            family: "ip",
+            name: "torii_input",
+            listing: listings[1],
+        },
+        policy_evidence::Table {
+            family: "ip6",
+            name: "torii_ipv6_block",
+            listing: listings[2],
+        },
+    ]
+}
+fn evidence(listings: &[&str; 3]) -> io::Result<OwnedPolicy> {
+    OwnedPolicy::new(policy_evidence::encode(&tables(listings)).map_err(io::Error::other)?)
 }
 fn snapshot<'a>(tables: &'a [&str; 3]) -> policy_update::Snapshot<'a> {
     policy_update::Snapshot {
@@ -181,11 +199,34 @@ fn bundle_observer_helper() -> Result<(), Box<dyn std::error::Error>> {
 fn acknowledged_bundle_attempt_survives_two_observer_restarts()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new()?;
+    // The test supplies trusted operation and revision labels; framing validates
+    // table membership but does not attest those labels or establish quiescence.
+    let baseline_tables = tables(&BASELINE);
+    let candidate_tables = tables(&CANDIDATE);
+    let bound = policy_evidence::bind(
+        BINDING,
+        policy_evidence::Snapshot {
+            binding: BINDING,
+            revision: 10,
+            tables: &baseline_tables,
+        },
+        policy_evidence::Snapshot {
+            binding: BINDING,
+            revision: 11,
+            tables: &candidate_tables,
+        },
+    )
+    .map_err(io::Error::other)?;
     let record = UncertainSubmission::new(
         &journal()?,
         ATTEMPT,
-        evidence(&BASELINE)?,
-        evidence(&CANDIDATE)?,
+        OwnedPolicy::new(bound.baseline(BINDING).ok_or("baseline binding")?.to_vec())?,
+        OwnedPolicy::new(
+            bound
+                .candidate(BINDING)
+                .ok_or("candidate binding")?
+                .to_vec(),
+        )?,
     )?;
     let stored = AttemptFile::create(&dir.0, record)?;
     drop(stored); // Successful creation completed before either observer starts.
