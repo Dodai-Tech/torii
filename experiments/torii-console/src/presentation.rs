@@ -126,6 +126,58 @@ fn page_view(state: &State) -> Ui<Message> {
     }
 }
 
+/// Bytes a dynamic label may occupy, leaving room for the visible cut marker.
+///
+/// Fusuma 0.3.1 stores a label in [`fusuma::TEXT_CAP`] bytes and cuts longer
+/// text at a character boundary without saying so; every dynamic string here
+/// is bounded first, so the cut is visible instead of silent.
+const LABEL_BYTES: usize = fusuma::TEXT_CAP - 4;
+
+/// Marks text this view shortened; the toolkit would otherwise cut it silently.
+const CUT: &str = " ...";
+
+/// Escape controls and shorten UTF-8 text to the toolkit's label budget.
+pub(crate) fn label(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        let piece = if ch.is_control() {
+            ch.escape_default().collect::<String>()
+        } else {
+            ch.to_string()
+        };
+        if out.len() + piece.len() > LABEL_BYTES {
+            out.push_str(CUT);
+            return out;
+        }
+        out.push_str(&piece);
+    }
+    out
+}
+
+/// Escape opaque bytes (an interface name is not guaranteed UTF-8) within `budget`.
+pub(crate) fn escaped_within(bytes: &[u8], budget: usize) -> String {
+    let mut out = String::new();
+    for byte in bytes {
+        let piece: String = std::ascii::escape_default(*byte).map(char::from).collect();
+        if out.len() + piece.len() > budget {
+            out.push_str(CUT);
+            return out;
+        }
+        out.push_str(&piece);
+    }
+    out
+}
+
+/// Escape and shorten opaque bytes to the toolkit's label budget.
+pub(crate) fn label_bytes(bytes: &[u8]) -> String {
+    escaped_within(bytes, LABEL_BYTES)
+}
+
+/// Rows the catalog page draws before it stops and says how many remain.
+const MAX_APPS: usize = 40;
+/// Ports shown for one app; the rest are counted, not silently dropped.
+const MAX_PORTS: usize = 4;
+
 fn catalog_view(state: &CatalogState) -> Ui<Message> {
     let mut content = Vec::new();
     match state {
@@ -133,15 +185,29 @@ fn catalog_view(state: &CatalogState) -> Ui<Message> {
             content.push(Ui::text("No apps available."))
         }
         CatalogState::Ready(apps) => {
-            for app in apps {
-                content.push(Ui::text(format!("{} ({})", app.name, app.id)));
-                for port in &app.ports {
-                    content.push(Ui::caption(format!("Descriptive port: {port}")));
+            content.push(Ui::caption(format!("{} apps in catalog", apps.len())));
+            for app in apps.iter().take(MAX_APPS) {
+                content.push(Ui::text(label(&app.name)));
+                content.push(Ui::caption(label(&format!("id: {}", app.id))));
+                for port in app.ports.iter().take(MAX_PORTS) {
+                    content.push(Ui::caption(label(&format!("port: {port}"))));
                 }
+                if app.ports.len() > MAX_PORTS {
+                    content.push(Ui::caption(format!(
+                        "+{} more ports for this app",
+                        app.ports.len() - MAX_PORTS
+                    )));
+                }
+            }
+            if apps.len() > MAX_APPS {
+                content.push(Ui::caption(format!(
+                    "Showing first {MAX_APPS} of {} apps.",
+                    apps.len()
+                )));
             }
         }
         CatalogState::Error(error) => {
-            content.push(Ui::text(format!("Catalog unavailable: {error}")))
+            content.push(Ui::text(label(&format!("Catalog unavailable: {error}"))))
         }
     }
     Ui::column(content).gap(8)
@@ -175,6 +241,53 @@ mod tests {
                 .texts()
                 .iter()
                 .any(|text| text.contains("No apps available"))
+        );
+    }
+
+    #[test]
+    fn labels_escape_controls_and_cut_visibly_within_the_toolkit_budget() {
+        use super::label;
+        assert_eq!(label("a\nb"), "a\\nb");
+        let cut = label(&"e".repeat(fusuma::TEXT_CAP * 2));
+        assert!(cut.ends_with(" ..."), "{cut}");
+        assert!(cut.len() <= fusuma::TEXT_CAP, "{}", cut.len());
+        assert!(cut.is_char_boundary(cut.len()));
+        let unicode = label(&"\u{e9}".repeat(fusuma::TEXT_CAP));
+        assert!(unicode.len() <= fusuma::TEXT_CAP, "{}", unicode.len());
+        assert!(std::str::from_utf8(unicode.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn long_or_numerous_catalog_entries_are_bounded_and_counted() {
+        use super::{MAX_APPS, MAX_PORTS, catalog_view};
+        let apps = (0..MAX_APPS + 5)
+            .map(|index| AppSummary {
+                name: format!("App {index} {}", "x".repeat(120)),
+                id: format!("id-{index}-{}", "y".repeat(120)),
+                ports: (0..MAX_PORTS + 2)
+                    .map(|port| format!("{port}/Tcp: {}", "z".repeat(80)))
+                    .collect(),
+            })
+            .collect();
+        let view = catalog_view(&CatalogState::Ready(apps));
+        let built = fusuma::doc::built::<Message, _>(&view);
+        let texts = built.texts();
+        assert!(
+            texts.iter().all(|text| text.len() <= fusuma::TEXT_CAP),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text.ends_with(" ...")));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Showing first 40 of 45 apps.")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("+2 more ports for this app")),
+            "{texts:?}"
         );
     }
 

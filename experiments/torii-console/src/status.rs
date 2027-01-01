@@ -3,7 +3,7 @@
 use fusuma::Ui;
 use torii::status::v1::{GatewayStatus, InterfaceState, InventoryAvailability, NetworkInterface};
 
-use crate::presentation::Message;
+use crate::presentation::{Message, escaped_within, label, label_bytes};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Example {
@@ -33,27 +33,17 @@ impl Example {
     }
 }
 
-/// Escape opaque bytes and controls rather than treating interface names as UI text.
-fn escaped(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .flat_map(|byte| std::ascii::escape_default(*byte))
-        .map(char::from)
-        .collect()
-}
+/// A name gets this much of the line so the longest state word ("lower layer
+/// down") still fits inside the toolkit's label budget with the cut marker.
+const NAME_BYTES: usize = 21;
 
-// A short escaped label fits Fusuma 0.3.1's fixed-size text nodes.
-fn short(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for byte in bytes {
-        let escape: String = std::ascii::escape_default(*byte).map(char::from).collect();
-        if out.len() + escape.len() > 28 {
-            out.push_str("...");
-            break;
-        }
-        out.push_str(&escape);
-    }
-    out
+/// One interface line: opaque name, then the kernel's reported state.
+fn interface_line(name: &[u8], state: i32) -> String {
+    label(&format!(
+        "{} — kernel state: {}",
+        escaped_within(name, NAME_BYTES),
+        interface_state(state)
+    ))
 }
 
 fn interface_state(value: i32) -> &'static str {
@@ -93,11 +83,7 @@ pub(crate) fn view(example: Example) -> Ui<Message> {
                 if snapshot.inventory_availability == InventoryAvailability::Available as i32 {
                     content.push(Ui::text("Example inventory: available"));
                     for interface in snapshot.interfaces {
-                        content.push(Ui::text(format!(
-                            "{} — kernel state: {}",
-                            escaped(&interface.name),
-                            interface_state(interface.state)
-                        )));
+                        content.push(Ui::text(interface_line(&interface.name, interface.state)));
                         content.push(Ui::caption(format!(
                             "Index: {} · MTU: {}",
                             interface
@@ -143,7 +129,10 @@ pub(crate) fn local_view(
         )),
         Ok(status) => {
             let id = status.gateway_id.as_bytes();
-            content.push(Ui::text(format!("Historical gateway ID: {}", short(id))));
+            content.push(Ui::text(label(&format!(
+                "Historical gateway ID: {}",
+                label_bytes(id)
+            ))));
             content.push(Ui::caption(format!(
                 "Observation time (Unix ms): {}",
                 status
@@ -153,12 +142,7 @@ pub(crate) fn local_view(
             if status.inventory_availability == InventoryAvailability::Available as i32 {
                 content.push(Ui::text("Inventory at observation: available"));
                 for interface in status.interfaces.iter().take(16) {
-                    let name = &interface.name;
-                    content.push(Ui::text(format!(
-                        "{} — kernel: {}",
-                        short(name),
-                        interface_state(interface.state)
-                    )));
+                    content.push(Ui::text(interface_line(&interface.name, interface.state)));
                     content.push(Ui::caption(format!(
                         "Index: {} · MTU: {}",
                         interface
@@ -182,8 +166,18 @@ pub(crate) fn local_view(
 
 #[cfg(test)]
 mod tests {
-    use super::{Example, escaped, interface_state, view};
-    use crate::presentation::Message;
+    use super::{Example, InterfaceState, interface_state, view};
+    use crate::presentation::{Message, escaped_within};
+
+    #[test]
+    fn long_interface_names_keep_the_kernel_state_visible() {
+        let line = super::interface_line(&[b'x'; 200], InterfaceState::LowerLayerDown as i32);
+        assert!(line.contains("lower layer down"), "{line}");
+        assert!(line.contains(" ..."), "{line}");
+        assert!(line.len() <= fusuma::TEXT_CAP, "{}", line.len());
+        let raw = super::interface_line(b"lan\n\xff", InterfaceState::Up as i32);
+        assert!(raw.contains("lan\\n\\xff"), "{raw}");
+    }
 
     #[test]
     fn examples_are_explicit_and_never_serve_a_stale_snapshot() {
@@ -249,7 +243,7 @@ mod tests {
 
     #[test]
     fn opaque_names_are_escaped_and_unknown_enums_are_unknown() {
-        assert_eq!(escaped(b"e\n\xff"), "e\\n\\xff");
+        assert_eq!(escaped_within(b"e\n\xff", 60), "e\\n\\xff");
         assert_eq!(interface_state(100), "unknown");
     }
 }
