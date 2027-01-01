@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
+use std::time::Instant;
 
 use crate::dhcp::{Lease, Pool, PoolError, Reservation as PoolReservation};
 use crate::dhcp_wire::{self, Kind, NetworkOptions, PacketError, ReplySettings};
@@ -24,6 +25,8 @@ pub enum SessionError {
     Reservation(PoolError),
     /// Time went backwards; state is unchanged.
     ClockRegression,
+    /// A checkpoint has an invalid or ambiguous binding or time.
+    InvalidCheckpoint,
     /// A nonzero lifetime or capacity is required, or a deadline overflowed.
     InvalidSettings,
 }
@@ -110,6 +113,50 @@ pub struct Sessions {
     reservations: Vec<FixedReservation>,
     entries: Vec<Entry>,
     last_now: Option<u64>,
+}
+
+/// Single-use, process-local handoff of sessions and their original configuration.
+///
+/// This opaque value is neither serializable nor cloneable. It is not a reboot
+/// checkpoint or a substitute for a durable lease authority. Both sides must
+/// use the same nondecreasing clock, including elapsed time while suspended;
+/// the caller must quiesce all other writers and never use a forked copy.
+#[derive(Debug)]
+pub struct SessionHandoff {
+    sessions: Sessions,
+    captured: u64,
+    instant: Instant,
+}
+
+impl SessionHandoff {
+    /// Resume the consumed session state without extending any lease.
+    ///
+    /// The caller must pass seconds from the very same continuous clock used
+    /// before the handoff; `now` must account for the whole interval including
+    /// suspend. A monotonic elapsed-time check rejects obvious clock regression,
+    /// but cannot attest the caller's clock or detect every suspend behavior.
+    /// Offers are not restored. Expired leases are discarded.
+    ///
+    /// # Errors
+    /// Returns an error if time regresses or cannot account for elapsed time
+    /// rounded up to whole seconds. On error the single-use handoff is discarded.
+    pub fn resume(mut self, now: u64) -> Result<Sessions, SessionError> {
+        let elapsed = Instant::now()
+            .checked_duration_since(self.instant)
+            .ok_or(SessionError::ClockRegression)?;
+        let minimum = elapsed
+            .as_secs()
+            .saturating_add(u64::from(elapsed.subsec_nanos() != 0));
+        if now
+            .checked_sub(self.captured)
+            .is_none_or(|delta| delta < minimum)
+        {
+            return Err(SessionError::ClockRegression);
+        }
+        self.sessions.entries.retain(|entry| entry.expires > now);
+        self.sessions.last_now = Some(now);
+        Ok(self.sessions)
+    }
 }
 
 impl Sessions {
@@ -211,6 +258,58 @@ impl Sessions {
             .map_err(SessionError::Reservation)?;
         self.reservations = fixed;
         Ok(self)
+    }
+
+    /// Consume this store for a bounded, single-use, in-process handoff.
+    ///
+    /// Only committed, currently active leases are handed off; offers are
+    /// discarded. Existing configuration and reservations move with the store,
+    /// preventing an accidental restore into a different pool. The caller must
+    /// stop all packet processing and keep the same continuous time source.
+    /// This does not persist leases, handle reboot, or establish that a previous
+    /// server process stopped. On failure the consumed store is discarded.
+    ///
+    /// # Errors
+    /// Rejects a regressed clock or inconsistent active identities, addresses,
+    /// reservations or deadlines. No lease time is extended.
+    pub fn into_handoff(mut self, now: u64) -> Result<SessionHandoff, SessionError> {
+        let instant = Instant::now();
+        if self.last_now.is_some_and(|last| now < last) {
+            return Err(SessionError::ClockRegression);
+        }
+        self.entries
+            .retain(|entry| entry.phase == Phase::Committed && entry.expires > now);
+        if self.entries.len() > self.settings.capacity || self.entries.len() > MAX_SESSIONS {
+            return Err(SessionError::InvalidCheckpoint);
+        }
+        let mut identities = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        for entry in &self.entries {
+            let identity_valid = match entry.identity.as_slice() {
+                [0, _, _, _, _, _, _] => true,
+                [1, id @ ..] => !id.is_empty() && id.len() <= 255,
+                _ => false,
+            };
+            if !identity_valid
+                || !identities.insert(&entry.identity)
+                || !addresses.insert(entry.address)
+                || !self.pool.allocates(entry.address)
+                || entry.expires - now > u64::from(self.settings.lease_seconds)
+                || self.reservations.iter().any(|reservation| {
+                    (reservation.identity == entry.identity && reservation.address != entry.address)
+                        || (reservation.address == entry.address
+                            && reservation.identity != entry.identity)
+                })
+            {
+                return Err(SessionError::InvalidCheckpoint);
+            }
+        }
+        self.last_now = Some(now);
+        Ok(SessionHandoff {
+            sessions: self,
+            captured: now,
+            instant,
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -382,5 +481,136 @@ impl Sessions {
             phase,
         });
         Ok(Some(response))
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    fn ip(n: u8) -> Ipv4Addr {
+        Ipv4Addr::new(192, 168, 10, n)
+    }
+    fn sessions() -> Sessions {
+        let config =
+            torii_config::parse_config(include_str!("../../torii-config/assets/gateway.toml"))
+                .expect("config");
+        let pool = Pool::from_gateway(&config, ip(2), ip(9)).expect("pool");
+        Sessions::new(
+            pool,
+            Settings {
+                server: ip(1),
+                capacity: 4,
+                offer_seconds: 10,
+                lease_seconds: 60,
+            },
+        )
+        .expect("settings")
+        .with_reservations(vec![Reservation {
+            identity: ReservationIdentity::Mac([2, 0, 0, 0, 0, 1]),
+            address: ip(2),
+        }])
+        .expect("reservation")
+    }
+    fn entry(id: Vec<u8>, address: u8, expires: u64, phase: Phase) -> Entry {
+        Entry {
+            identity: id,
+            xid: [1; 4],
+            renewal_xid: Some([2; 4]),
+            address: ip(address),
+            expires,
+            phase,
+        }
+    }
+    fn mac(n: u8) -> Vec<u8> {
+        vec![0, 2, 0, 0, 0, 0, n]
+    }
+
+    #[test]
+    fn committed_handoff_retains_deadline_and_reservations_but_drops_offers() {
+        let mut s = sessions();
+        s.last_now = Some(10);
+        s.entries.push(entry(mac(1), 2, 60, Phase::Committed));
+        s.entries.push(entry(mac(2), 3, 20, Phase::Offered));
+        let s = s
+            .into_handoff(10)
+            .expect("export")
+            .resume(11)
+            .expect("resume");
+        assert_eq!(s.entries.len(), 1);
+        assert_eq!(s.entries[0].expires, 60);
+        assert_eq!(s.entries[0].renewal_xid, Some([2; 4]));
+        assert_eq!(s.candidate(&mac(3), 11).expect("candidate"), Some(ip(3)));
+        assert_eq!(s.last_now, Some(11));
+    }
+
+    #[test]
+    fn expired_lease_is_not_resurrected_and_clock_regression_fails() {
+        let mut s = sessions();
+        s.entries.push(entry(mac(1), 2, 11, Phase::Committed));
+        assert!(
+            s.into_handoff(10)
+                .expect("export")
+                .resume(11)
+                .expect("resume")
+                .entries
+                .is_empty()
+        );
+        let mut s = sessions();
+        s.last_now = Some(12);
+        assert!(matches!(
+            s.into_handoff(11),
+            Err(SessionError::ClockRegression)
+        ));
+        assert!(matches!(
+            sessions().into_handoff(10).expect("export").resume(9),
+            Err(SessionError::ClockRegression)
+        ));
+    }
+
+    #[test]
+    fn malformed_duplicate_conflicting_out_of_pool_and_long_leases_fail_closed() {
+        let invalid = vec![
+            vec![entry(vec![1], 3, 20, Phase::Committed)],
+            vec![entry(vec![0; 8], 3, 20, Phase::Committed)],
+            vec![entry(mac(1), 3, 20, Phase::Committed)],
+            vec![entry(mac(3), 2, 20, Phase::Committed)],
+            vec![entry(mac(3), 10, 20, Phase::Committed)],
+            vec![entry(mac(3), 3, 71, Phase::Committed)],
+            vec![
+                entry(mac(3), 3, 20, Phase::Committed),
+                entry(mac(3), 4, 20, Phase::Committed),
+            ],
+            vec![
+                entry(mac(3), 3, 20, Phase::Committed),
+                entry(mac(4), 3, 20, Phase::Committed),
+            ],
+        ];
+        for entries in invalid {
+            let mut s = sessions();
+            s.entries = entries;
+            assert!(matches!(
+                s.into_handoff(10),
+                Err(SessionError::InvalidCheckpoint)
+            ));
+        }
+    }
+
+    #[test]
+    fn option61_identity_does_not_alias_mac_and_full_length_is_valid() {
+        let mut s = sessions();
+        let mut id = vec![1];
+        id.extend([7; 255]);
+        s.entries.push(entry(id, 3, 20, Phase::Committed));
+        s.entries.push(entry(mac(1), 2, 20, Phase::Committed));
+        assert_eq!(
+            s.into_handoff(10)
+                .expect("export")
+                .resume(11)
+                .expect("resume")
+                .entries
+                .len(),
+            2
+        );
     }
 }

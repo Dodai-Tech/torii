@@ -7,3 +7,5 @@ See the workspace README for current status and verification.
 The explicitly invoked experimental `torii-lan-dhcp` foreground binary validates operator TOML before opening its Linux LAN socket; it is not installed or started automatically and is not production-ready. See `docs/dhcp.md` for shutdown, rate and verification limits.
 
 Experimental WAN acquisition can explicitly opt into an interface-bound Linux link receiver; see [the WAN DHCP notes](../../docs/wan-dhcp.md) for its CAP_NET_RAW requirement, strict checksum policy and verification limits.
+
+The optional single-use in-process session handoff retains active leases without extending deadlines and is not persistent across process death or reboot. Its caller must ensure exclusive writers and a continuous clock; see `docs/dhcp.md`.
