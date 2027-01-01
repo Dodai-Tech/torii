@@ -1,0 +1,22 @@
+name: WAN DHCP namespace lab
+
+# Privileged namespace work only on a fresh manually dispatched hosted VM.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wan-dhcp-lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Run disposable WAN DHCP namespace lab
+        run: nu scripts/ci/wan_dhcp_namespace_lab.nu

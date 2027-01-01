@@ -1,0 +1,121 @@
+#!/usr/bin/env nu
+# Only a manually dispatched, disposable GitHub-hosted Linux VM.
+
+def checked [command: list<string>] {
+    let r = (do { run-external $command.0 ...($command | skip 1) } | complete)
+    if $r.exit_code != 0 { error make {msg: $"($command.0) failed: ($r.stderr)"} }
+    $r.stdout
+}
+
+def require [condition: bool, message: string] {
+    if not $condition { error make {msg: $message} }
+}
+
+def await-marker [file: string, marker: string, message: string] {
+    for _ in 0..199 {
+        if ($file | path exists) and ((open --raw $file) | str contains $marker) { return }
+        sleep 100ms
+    }
+    error make {msg: $message}
+}
+
+def run-lab [fixture: string] {
+    let id = (random uuid | str substring 0..7 | str replace --all '-' '')
+    let server = $"tw($id)s"
+    let client = $"tw($id)c"
+    let a = $"tw($id)a"
+    let b = $"tw($id)b"
+    let dir = (checked [mktemp -d /tmp/torii-wan-dhcp.XXXXXXXX] | str trim)
+    let server_log = ($dir | path join server.log)
+    let client_log = ($dir | path join client.log)
+    let capture = ($dir | path join capture.log)
+    let assigned = ($dir | path join assigned)
+    let leases = ($dir | path join leases)
+    mut created = []
+    mut link_created = false
+    mut jobs = []
+    let result = (try {
+        for name in [$server $client] {
+            checked [ip netns add $name] | ignore
+            $created = ($created | append $name)
+            checked [ip -n $name link set lo up] | ignore
+        }
+        checked [ip link add $a type veth peer name $b] | ignore
+        $link_created = true
+        checked [ip link set $a netns $server] | ignore
+        checked [ip link set $b netns $client] | ignore
+        checked [ip -n $server link set $a name eth0] | ignore
+        checked [ip -n $client link set $b name eth0] | ignore
+        checked [ip -n $client link set eth0 address '02:54:00:12:34:56'] | ignore
+        checked [ip -n $server link set eth0 up] | ignore
+        checked [ip -n $client link set eth0 up] | ignore
+        checked [ip -n $server addr add 198.18.0.1/24 dev eth0] | ignore
+        # No client address: the explicit host route models the minimum route
+        # needed for an unconfigured Linux UDP socket to send limited broadcast.
+        checked [ip -n $client route add broadcast 255.255.255.255/32 dev eth0] | ignore
+        require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'client already has an IPv4 address'
+        $jobs = ($jobs | append (job spawn {
+            ^ip netns exec $server dnsmasq --no-daemon --user=root --group=root --conf-file=/dev/null --port=0 --no-resolv --no-hosts --bind-interfaces --interface=eth0 --dhcp-range=198.18.0.20,198.18.0.20,255.255.255.0,2m --dhcp-option=3,198.18.0.1 --dhcp-option=6,198.18.0.53 $"--dhcp-leasefile=($leases)" --log-dhcp --log-facility=- out+err> $server_log
+        }))
+        await-marker $server_log 'started' 'dnsmasq did not start'
+        # Independent packet capture verifies the renew request is unicast,
+        # not merely inferred from the client's state machine.
+        $jobs = ($jobs | append (job spawn {
+            ^ip netns exec $server tcpdump -l -n -i eth0 -c 1 'udp and src host 198.18.0.20 and dst host 198.18.0.1 and dst port 67' out+err> $capture
+        }))
+        await-marker $capture 'listening on eth0' 'tcpdump did not start'
+        $jobs = ($jobs | append (job spawn {
+            ^ip netns exec $client $fixture --disposable-ci-vm $assigned out+err> $client_log
+        }))
+        await-marker $client_log 'wan_lab_acquired_preaddress=passed' 'pre-address DHCP acquisition failed'
+        require ((checked [ip -n $client -4 -o addr show dev eth0] | str trim) == '') 'acquisition unexpectedly configured an address'
+        print 'wan_lab_acquired_preaddress=passed'
+        checked [ip -n $client addr add 198.18.0.20/24 dev eth0] | ignore
+        '' | save $assigned
+        await-marker $client_log 'wan_lab_client_renewal_ack=passed' 'real server renewal did not complete'
+        await-marker $capture '198.18.0.20.68 > 198.18.0.1.67' 'unicast renewal packet not observed'
+        await-marker $client_log 'wan_lab_simulated_expiry=passed' 'simulated expiry event not emitted'
+        print 'wan_lab_unicast_renewal=passed'
+        print 'wan_lab_simulated_expiry=passed'
+        {ok: true, error: ''}
+    } catch {|err| {ok: false, error: $err.msg} })
+    if not $result.ok {
+        for file in [$server_log $client_log $capture] { if ($file | path exists) { print -e (open --raw $file) } }
+    }
+    mut failures = []
+    for name in ($created | reverse) {
+        let pids = (do { ^ip netns pids $name } | complete)
+        if $pids.exit_code == 0 {
+            for pid in ($pids.stdout | lines) { do { ^kill -KILL $pid } | complete | ignore }
+        } else { $failures = ($failures | append $"cannot list ($name) processes") }
+        let removed = (do { ^ip netns del $name } | complete)
+        if $removed.exit_code != 0 { $failures = ($failures | append $"cannot delete ($name): ($removed.stderr)") }
+    }
+    # Covers failures before both ends were moved into their namespaces.
+    if $link_created {
+        for name in [$a $b] { do { ^ip link del $name } | complete | ignore }
+    }
+    for job in $jobs { try { job kill $job } catch { } }
+    let rm_error = (try { rm -rf $dir; '' } catch {|err| $err.msg })
+    if $rm_error != '' { $failures = ($failures | append $rm_error) }
+    if ($failures | is-not-empty) { error make {msg: $"cleanup failed: ($failures | str join '; '); lab error: ($result.error)"} }
+    if not $result.ok { error make {msg: $result.error} }
+    print 'wan_lab=passed'
+}
+
+def main [--inside, --fixture: string] {
+    require (($nu.os-info.name == 'linux') and ($env.GITHUB_ACTIONS? == 'true') and ($env.RUNNER_ENVIRONMENT? == 'github-hosted') and ($env.GITHUB_EVENT_NAME? == 'workflow_dispatch')) 'requires a manually dispatched disposable GitHub Linux VM'
+    let root = ($env.CURRENT_FILE | path dirname | path join .. .. | path expand)
+    cd $root
+    if $inside {
+        require ((^id -u | str trim) == '0') 'requires root inside disposable VM'
+        require ($fixture != null) 'requires prebuilt fixture binary'
+        run-lab $fixture
+    } else {
+        ^cargo build --locked -p torii-dhcp --example wan_namespace_lab
+        ^sudo -n apt-get update -qq
+        ^sudo -n apt-get install -y -qq dnsmasq-base tcpdump
+        let binary = ($root | path join target debug examples wan_namespace_lab)
+        ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --fixture $binary
+    }
+}
