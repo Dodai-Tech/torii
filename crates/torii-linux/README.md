@@ -6,4 +6,6 @@ The [site-mesh policy preview](../../docs/site-mesh.md) is offline only; it does
 
 The [VLAN and guest-zone plan](../../docs/vlan-plan.md) validates offline intent with default inter-zone deny; a separate opt-in IPv4 forwarding preview renders explicit directional service grants. Neither creates interfaces nor enforces isolation.
 
+The separate [IPv6 block preview](../../docs/ipv6-policy.md) is deliberately disruptive and offline only. It does not configure IPv6 or make the default firewall protect it.
+
 See the workspace README for current status and verification.
