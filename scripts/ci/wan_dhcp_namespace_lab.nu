@@ -157,7 +157,7 @@ def run-lab [fixture: string] {
         let reconcile = ($fixture | path dirname | path join wan_reconcile_lab)
         let reconciled = (do { $records | ^ip netns exec $client $reconcile --disposable-ci-vm } | complete)
         if $reconciled.exit_code != 0 { error make {msg: $"WAN reconcile fixture failed: ($reconciled.stderr)"} }
-        for marker in ['wan_reconcile_apply=passed' 'wan_reconcile_expiry=passed' 'wan_reconcile_eof_withdrawal=passed' 'wan_reconcile_live_apply=passed' 'wan_reconcile_live_sigkill_withdrawal=passed'] {
+        for marker in ['wan_reconcile_apply=passed' 'wan_reconcile_expiry=passed' 'wan_reconcile_eof_withdrawal=passed' 'wan_reconcile_live_broadcast_route=passed' 'wan_reconcile_live_apply=passed' 'wan_reconcile_live_sigkill_withdrawal=passed'] {
             require ($reconciled.stdout | str contains $marker) $"missing ($marker)"
             print $marker
         }

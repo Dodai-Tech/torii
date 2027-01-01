@@ -29,10 +29,30 @@ fn read_record(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     }
 }
 
+// Restore only the fixed fixture route, never an unexpected or duplicate route.
+#[cfg(any(target_os = "linux", test))]
+fn fixture_broadcast_route(listing: &str) -> io::Result<bool> {
+    match listing.trim() {
+        "" => Ok(false),
+        "broadcast 255.255.255.255 dev eth0 scope link" => Ok(true),
+        _ => Err(io::Error::other("unexpected broadcast route")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::read_record;
+    use super::{fixture_broadcast_route, read_record};
     use std::io::{BufReader, Cursor};
+
+    #[test]
+    fn broadcast_route_recreation_rejects_foreign_or_duplicate_routes() {
+        assert_eq!(fixture_broadcast_route("").ok(), Some(false));
+        let expected = "broadcast 255.255.255.255 dev eth0 scope link\n";
+        assert_eq!(fixture_broadcast_route(expected).ok(), Some(true));
+        assert!(fixture_broadcast_route("broadcast 255.255.255.255 dev eth1 scope link").is_err());
+        assert!(fixture_broadcast_route(&format!("{expected}{expected}")).is_err());
+        assert!(fixture_broadcast_route("unicast 255.255.255.255 dev eth0 scope link").is_err());
+    }
 
     #[test]
     fn bounded_records_reject_oversize_and_partial_lines() {
@@ -63,7 +83,7 @@ mod tests {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::read_record;
+    use super::{fixture_broadcast_route, read_record};
     use std::{
         cell::RefCell,
         io::{self, BufReader, Read, Write},
@@ -421,6 +441,45 @@ mod linux {
             return Err(io::Error::other("DNS slot not cleared on withdrawal").into());
         }
         println!("wan_reconcile_eof_withdrawal=passed");
+        // Linux can remove the fixture's limited-broadcast route when the last
+        // eth0 IPv4 address is deleted during replay. Restore only that fixed
+        // route, without replacing an unexpected route or installing a server
+        // reverse route. This is a lab prerequisite, not WAN provisioning.
+        let route = || {
+            ip(&[
+                "-4",
+                "route",
+                "show",
+                "table",
+                "local",
+                "exact",
+                "255.255.255.255/32",
+            ])
+        };
+        if !fixture_broadcast_route(&route()?)? {
+            ip(&[
+                "-4",
+                "route",
+                "add",
+                "broadcast",
+                "255.255.255.255/32",
+                "dev",
+                "eth0",
+            ])?;
+        }
+        if !fixture_broadcast_route(&route()?)? {
+            return Err(io::Error::other("fixture broadcast route missing").into());
+        }
+        let server_route = Command::new("ip")
+            .args(["-4", "route", "get", ROUTER])
+            .output()?;
+        if server_route.status.code() != Some(2)
+            || !String::from_utf8_lossy(&server_route.stderr).contains("Network is unreachable")
+        {
+            return Err(io::Error::other("server route lookup did not report unreachable").into());
+        }
+        state(false)?;
+        println!("wan_reconcile_live_broadcast_route=passed");
         live_producer(index)?;
         Ok(())
     }
