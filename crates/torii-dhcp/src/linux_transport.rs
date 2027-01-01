@@ -17,9 +17,10 @@ use nix::sys::socket::{
     bind, recvmsg, sendmsg, setsockopt, socket, sockopt,
 };
 
-use crate::dhcp_runtime::{DatagramBridge, Ingress};
+use crate::dhcp_runtime::{DatagramBridge, Ingress, fenced_scoped};
 use crate::dhcp_session::{SessionError, Sessions};
 use crate::dhcp_wire::MAX_PACKET_BYTES;
+use crate::fenced_sessions::FencedSessions;
 
 /// Outcome of processing a single datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,10 +35,16 @@ pub enum Outcome {
 #[derive(Debug)]
 pub struct LinuxTransport {
     socket: std::os::fd::OwnedFd,
-    bridge: DatagramBridge,
+    backend: Backend,
     interface: String,
     index: u32,
     gateway: Ipv4Addr,
+}
+
+#[derive(Debug)]
+enum Backend {
+    Ephemeral(DatagramBridge),
+    Fenced(FencedSessions),
 }
 
 impl LinuxTransport {
@@ -52,7 +59,6 @@ impl LinuxTransport {
     /// Returns an error when the LAN interface does not exist, the gateway
     /// address is invalid, or the scoped socket cannot be opened and bound.
     pub fn bind(config: &crate::Config, sessions: Sessions) -> io::Result<Self> {
-        let interface = config.lan_interface().to_owned();
         let gateway: Ipv4Addr = config.lan_address().parse().map_err(io::Error::other)?;
         if !sessions.matches_gateway(gateway, config.lan_prefix()) {
             return Err(io::Error::new(
@@ -60,6 +66,30 @@ impl LinuxTransport {
                 "session LAN and explicit DNS settings must match gateway",
             ));
         }
+        Self::bind_backend(config, Backend::Ephemeral(DatagramBridge::new(sessions)))
+    }
+
+    /// Bind with a previously bootstrapped fresh-pool fence.
+    ///
+    /// The caller must establish the fence's documented pool and filesystem
+    /// prerequisites. The fence is held for the lifetime of the socket.
+    ///
+    /// # Errors
+    /// Rejects mismatched configuration and propagates socket failures.
+    pub fn bind_fenced(config: &crate::Config, sessions: FencedSessions) -> io::Result<Self> {
+        let gateway: Ipv4Addr = config.lan_address().parse().map_err(io::Error::other)?;
+        if !sessions.matches_gateway(gateway, config.lan_prefix()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session LAN and explicit DNS settings must match gateway",
+            ));
+        }
+        Self::bind_backend(config, Backend::Fenced(sessions))
+    }
+
+    fn bind_backend(config: &crate::Config, backend: Backend) -> io::Result<Self> {
+        let interface = config.lan_interface().to_owned();
+        let gateway: Ipv4Addr = config.lan_address().parse().map_err(io::Error::other)?;
         let index = if_nametoindex(interface.as_str()).map_err(io::Error::other)?;
         let socket = socket(
             AddressFamily::Inet,
@@ -79,7 +109,7 @@ impl LinuxTransport {
         .map_err(io::Error::other)?;
         Ok(Self {
             socket,
-            bridge: DatagramBridge::new(sessions),
+            backend,
             interface,
             index,
             gateway,
@@ -156,10 +186,16 @@ impl LinuxTransport {
             local: Ipv4Addr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()),
             gateway: self.gateway,
         };
-        let reply = match self.bridge.handle_scoped(&bytes[..len], now, ingress) {
-            Ok(Some(reply)) => reply,
-            Ok(None) | Err(SessionError::Packet) => return Ok(Outcome::Dropped),
-            Err(error) => return Err(io::Error::other(error)),
+        let reply = match &mut self.backend {
+            Backend::Ephemeral(bridge) => match bridge.handle_scoped(&bytes[..len], now, ingress) {
+                Ok(Some(reply)) => reply,
+                Ok(None) | Err(SessionError::Packet) => return Ok(Outcome::Dropped),
+                Err(error) => return Err(io::Error::other(error)),
+            },
+            Backend::Fenced(fence) => match fenced_scoped(fence, &bytes[..len], now, ingress)? {
+                Some(reply) => reply,
+                None => return Ok(Outcome::Dropped),
+            },
         };
         let pktinfo = nix::libc::in_pktinfo {
             ipi_ifindex: i32::try_from(self.index).map_err(io::Error::other)?,

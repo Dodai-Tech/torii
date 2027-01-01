@@ -12,6 +12,6 @@ The optional single-use in-process session handoff retains active leases without
 
 `restart_quarantine::RestartQuarantine` provides an offline whole-pool rejection contract when prior lease state is unknown. It has no release or persistence and is **not wired into service startup**; see `docs/dhcp.md` for the write-before-ACK and clock blockers.
 
-An optional Unix-only `fenced_sessions` library experiment writes and synchronizes a bounded dirty marker before returning replies; restart always quarantines. It is not integrated into the LAN service and does not persist or restore leases. See `docs/dhcp.md` for prerequisites and limits.
+An optional Unix-only `fenced_sessions` library experiment writes and synchronizes a bounded dirty marker before returning replies; restart always quarantines. The foreground LAN service can opt into a fresh fenced pool; it does not persist or restore leases, and every restart is refused. See `docs/dhcp.md` for prerequisites and limits.
 
 The offline `wan_reconcile` seam validates typed scoped address, route and DNS intent and drives an injected executor; it does not apply or persist network configuration. See the WAN DHCP notes for producer liveness, ownership and failure limits.

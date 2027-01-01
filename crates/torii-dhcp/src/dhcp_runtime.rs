@@ -74,41 +74,70 @@ impl DatagramBridge {
         now: u64,
         ingress: Ingress,
     ) -> Result<Option<ScopedReply>, SessionError> {
-        if u32::try_from(ingress.received_index) != Ok(ingress.index)
-            || ingress.index == 0
-            || ingress.local != ingress.gateway
-            || ingress.peer.port() != CLIENT_PORT
-        {
-            return Err(SessionError::Packet);
-        }
-        if allowed_ingress(
-            ingress.peer,
-            ingress.received_index,
-            ingress.index,
-            ingress.destination,
-            ingress.local,
-            ingress.gateway,
-        ) {
-            return Ok(self.handle(packet, now)?.map(|reply| ScopedReply {
-                packet: reply.packet,
-                destination: reply.destination,
-            }));
-        }
-        let request = dhcp_wire::parse(packet)?;
-        if ![ingress.gateway, Ipv4Addr::BROADCAST].contains(&ingress.destination)
-            || request.kind != dhcp_wire::Kind::BoundRequest
-            || request.client_address != Some(*ingress.peer.ip())
-        {
-            return Err(SessionError::Packet);
-        }
+        let destination = scoped_destination(packet, ingress)?;
         Ok(self
             .sessions
             .handle(packet, now)?
             .map(|packet| ScopedReply {
                 packet,
-                destination: ingress.peer,
+                destination,
             }))
     }
+}
+
+// Admit only supported direct-client forms before touching any session state.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn scoped_destination(
+    packet: &[u8],
+    ingress: Ingress,
+) -> Result<SocketAddrV4, SessionError> {
+    if u32::try_from(ingress.received_index) != Ok(ingress.index)
+        || ingress.index == 0
+        || ingress.local != ingress.gateway
+        || ingress.peer.port() != CLIENT_PORT
+    {
+        return Err(SessionError::Packet);
+    }
+    let request = dhcp_wire::parse(packet)?;
+    if allowed_ingress(
+        ingress.peer,
+        ingress.received_index,
+        ingress.index,
+        ingress.destination,
+        ingress.local,
+        ingress.gateway,
+    ) {
+        if !request.broadcast || request.kind == dhcp_wire::Kind::BoundRequest {
+            return Err(SessionError::Packet);
+        }
+        return Ok(SocketAddrV4::new(Ipv4Addr::BROADCAST, CLIENT_PORT));
+    }
+    if ![ingress.gateway, Ipv4Addr::BROADCAST].contains(&ingress.destination)
+        || request.kind != dhcp_wire::Kind::BoundRequest
+        || request.client_address != Some(*ingress.peer.ip())
+    {
+        return Err(SessionError::Packet);
+    }
+    Ok(ingress.peer)
+}
+
+// Apply identical ingress admission before the durable fence can mutate state.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub(crate) fn fenced_scoped(
+    fence: &mut crate::fenced_sessions::FencedSessions,
+    packet: &[u8],
+    now: u64,
+    ingress: Ingress,
+) -> io::Result<Option<ScopedReply>> {
+    let destination = match scoped_destination(packet, ingress) {
+        Ok(destination) => destination,
+        Err(SessionError::Packet) => return Ok(None),
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    Ok(fence.handle(packet, now)?.map(|packet| ScopedReply {
+        packet,
+        destination,
+    }))
 }
 
 #[cfg(any(target_os = "linux", test))]

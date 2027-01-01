@@ -64,23 +64,65 @@ mod linux {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn run() -> io::Result<()> {
-        let mut args = std::env::args_os().skip(1);
-        let path = args.next().ok_or_else(|| {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Mode {
+        Ephemeral,
+        FreshFenced(std::path::PathBuf),
+    }
+
+    fn parse_args(args: &[std::ffi::OsString]) -> io::Result<(&Path, Mode)> {
+        let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: torii-lan-dhcp /absolute/path/gateway.toml",
+                "usage: torii-lan-dhcp --ephemeral /absolute/gateway.toml | --fresh-fenced /absolute/new-directory --i-verified-unused-pool /absolute/gateway.toml",
             )
-        })?;
-        if args.next().is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected exactly one config path",
-            ));
+        };
+        match args {
+            [config] if !config.to_string_lossy().starts_with('-') => {
+                Ok((Path::new(config), Mode::Ephemeral))
+            }
+            [mode, config] if mode == "--ephemeral" => Ok((Path::new(config), Mode::Ephemeral)),
+            [mode, directory, ack, config]
+                if mode == "--fresh-fenced" && ack == "--i-verified-unused-pool" =>
+            {
+                Ok((Path::new(config), Mode::FreshFenced(directory.into())))
+            }
+            _ => Err(invalid()),
         }
-        let (config, sessions) = load(Path::new(&path))?;
-        let mut socket = LinuxTransport::bind(&config, sessions)?;
+    }
+
+    #[derive(Debug)]
+    enum Prepared {
+        Ephemeral(torii_dhcp::dhcp_session::Sessions),
+        Fenced(torii_dhcp::fenced_sessions::FencedSessions),
+    }
+
+    fn prepare(path: &Path, mode: Mode) -> io::Result<(torii_dhcp::Config, Prepared)> {
+        let (config, sessions) = load(path)?;
+        let prepared = match mode {
+            Mode::Ephemeral => Prepared::Ephemeral(sessions),
+            Mode::FreshFenced(directory) => Prepared::Fenced(
+                torii_dhcp::fenced_sessions::FencedSessions::bootstrap(sessions, &directory)?,
+            ),
+        };
+        Ok((config, prepared))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn run() -> io::Result<()> {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let (path, mode) = parse_args(&args)?;
+        let (config, prepared) = prepare(path, mode)?;
+        let (mut socket, mode_name) = match prepared {
+            Prepared::Ephemeral(sessions) => (
+                LinuxTransport::bind(&config, sessions)?,
+                "ephemeral; no restart safety",
+            ),
+            Prepared::Fenced(sessions) => (
+                LinuxTransport::bind_fenced(&config, sessions)?,
+                "fresh-fenced; all restarts quarantined",
+            ),
+        };
         let shutdown = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&shutdown);
         std::thread::Builder::new()
@@ -93,6 +135,7 @@ mod linux {
             "experimental LAN DHCP on {} (stdin byte or EOF stops)",
             config.lan_interface()
         );
+        println!("LAN DHCP mode: {mode_name}");
         io::stdout().flush()?;
         let start = Instant::now();
         service_loop(
@@ -176,6 +219,48 @@ mod linux {
                 io::ErrorKind::InvalidData
             );
             std::fs::remove_file(path)?;
+            Ok(())
+        }
+
+        #[test]
+        fn explicit_modes_and_existing_fence_fail_before_socket_binding() -> io::Result<()> {
+            let strings = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+            assert_eq!(parse_args(&strings(&["/config.toml"]))?.1, Mode::Ephemeral);
+            assert!(parse_args(&strings(&["--fresh-fenced", "/state", "/config.toml"])).is_err());
+            assert_eq!(
+                parse_args(&strings(&["--ephemeral", "/config.toml"]))?.1,
+                Mode::Ephemeral
+            );
+            let base =
+                std::env::temp_dir().join(format!("torii-lan-fence-mode-{}", std::process::id()));
+            std::fs::create_dir(&base)?;
+            let path = base.join("config.toml");
+            let config = include_str!("../../../../scripts/ci/fixtures/dhcp-lab.toml");
+            std::fs::write(&path, config)?;
+            let fence = base.join("fresh");
+            let (_, ephemeral) = prepare(&path, Mode::Ephemeral)?;
+            match &ephemeral {
+                Prepared::Ephemeral(sessions) => {
+                    std::hint::black_box(sessions);
+                }
+                Prepared::Fenced(_) => panic!("expected ephemeral"),
+            }
+            let (_, prepared) = prepare(&path, Mode::FreshFenced(fence.clone()))?;
+            match &prepared {
+                Prepared::Fenced(sessions) => {
+                    std::hint::black_box(sessions);
+                }
+                Prepared::Ephemeral(_) => panic!("expected fence"),
+            }
+            assert!(fence.join("dirty.log").exists());
+            drop(prepared);
+            assert_eq!(
+                prepare(&path, Mode::FreshFenced(fence))
+                    .expect_err("existing fence")
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            std::fs::remove_dir_all(base)?;
             Ok(())
         }
 

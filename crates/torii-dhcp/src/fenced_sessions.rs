@@ -16,7 +16,7 @@ const MAX_RECORDS: u64 = 4096;
 /// Experimental single-process responder fenced by an append-only dirty marker.
 ///
 /// This does not persist leases, prove delivery, authenticate clients, or stop
-/// noncooperating DHCP servers. It is not connected to the LAN listener. The
+/// noncooperating DHCP servers. The
 /// adapter must never be cloned across `fork`; lock and directory are never
 /// renamed, deleted or replaced. Its parent and all ancestors must be trusted,
 /// stable, local and private. Every cooperating writer must use the same path.
@@ -86,6 +86,11 @@ impl FencedSessions {
             count: 0,
             sealed: false,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_gateway(&self, gateway: std::net::Ipv4Addr, prefix: u8) -> bool {
+        self.sessions.matches_gateway(gateway, prefix)
     }
 
     /// Reject all restarts, including missing, corrupt and different-boot state.
@@ -184,6 +189,7 @@ mod tests {
         let mut p = vec![0; 240];
         p[..4].copy_from_slice(&[1, 1, 6, 0]);
         p[7] = 1;
+        p[10] = 128;
         p[28..34].copy_from_slice(&[2, 0, 0, 0, 0, id]);
         p[236..240].copy_from_slice(&[99, 130, 83, 99]);
         p.extend_from_slice(&[53, 1, if selecting { 3 } else { 1 }]);
@@ -231,6 +237,42 @@ mod tests {
         std::fs::remove_dir_all(path)?;
         Ok(())
     }
+    #[test]
+    fn scoped_fence_admits_before_mutation_and_syncs_before_exposing_reply() -> io::Result<()> {
+        use crate::dhcp_runtime::{Ingress, fenced_scoped};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        let path = root();
+        let mut fence = FencedSessions::bootstrap(sessions(), &path)?;
+        let gateway = Ipv4Addr::new(192, 168, 10, 1);
+        let mut ingress = Ingress {
+            peer: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68),
+            received_index: 2,
+            index: 3,
+            destination: Ipv4Addr::BROADCAST,
+            local: gateway,
+            gateway,
+        };
+        let header_len = std::fs::metadata(path.join("dirty.log"))?.len();
+        assert!(fenced_scoped(&mut fence, &packet(1, false), 100, ingress)?.is_none());
+        assert_eq!(std::fs::metadata(path.join("dirty.log"))?.len(), header_len);
+        ingress.received_index = 3;
+        let offer = fenced_scoped(&mut fence, &packet(1, false), 1, ingress)?.expect("offer");
+        assert_eq!(
+            offer.destination,
+            SocketAddrV4::new(Ipv4Addr::BROADCAST, 68)
+        );
+        assert_eq!(
+            std::fs::metadata(path.join("dirty.log"))?.len(),
+            header_len + 8
+        );
+        fence.journal = File::open(path.join("dirty.log"))?;
+        assert!(fenced_scoped(&mut fence, &packet(1, true), 2, ingress).is_err());
+        assert!(fenced_scoped(&mut fence, &packet(2, false), 3, ingress).is_err());
+        drop(fence);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
     #[test]
     fn failed_write_after_ack_preparation_never_returns_ack_and_seals_store() -> io::Result<()> {
         let path = root();

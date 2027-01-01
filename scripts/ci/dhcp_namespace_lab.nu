@@ -34,6 +34,7 @@ def run-lab [server: string] {
     let names = {gateway: $"td($id)g", lan: $"td($id)a", other: $"td($id)b"}
     let dir = (checked [mktemp -d /tmp/torii-dhcp.XXXXXXXX] | str trim)
     let log = ($dir | path join server.log)
+    let fence = ($dir | path join fresh-fence)
     let client = ($dir | path join client.log)
     let wrong_capture = ($dir | path join wrong-capture.log)
     # Fixed operator TOML, validated by the foreground binary before binding.
@@ -59,7 +60,7 @@ def run-lab [server: string] {
         make-link $id 1 $names.gateway $names.other eth2
         checked [ip -n $names.gateway addr add 192.168.10.1/24 dev eth1] | ignore
         checked [ip -n $names.gateway addr add 192.168.11.1/24 dev eth2] | ignore
-        $jobs = ($jobs | append (job spawn { ^ip netns exec $names.gateway $server --disposable-ci-supervise $config $stop out+err> $log }))
+        $jobs = ($jobs | append (job spawn { ^ip netns exec $names.gateway $server --disposable-ci-supervise $config $stop $fence out+err> $log }))
         mut ready = false
         for _ in 0..49 {
             if ($log | path exists) and ((open --raw $log) | str contains 'experimental LAN DHCP on eth1 (stdin byte or EOF stops)') { $ready = true; break }
@@ -123,6 +124,8 @@ def run-lab [server: string] {
             sleep 100ms
         }
         require $stopped 'foreground DHCP service did not shut down cleanly'
+        require ((open --raw $log) | str contains 'dhcp_lab_fenced_restart_refused=passed') 'fenced restart was not refused'
+        print 'dhcp_lab_fenced_restart_refused=passed'
         print 'dhcp_lab_foreground_service=passed'
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })

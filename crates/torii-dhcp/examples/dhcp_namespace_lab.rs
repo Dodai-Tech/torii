@@ -7,7 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let mode = args.first().map(String::as_str);
     if !(matches!(mode, Some("--disposable-ci-client")) && args.len() == 1
-        || matches!(mode, Some("--disposable-ci-supervise")) && args.len() == 3)
+        || matches!(mode, Some("--disposable-ci-supervise")) && args.len() == 4)
         || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
         || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
         || std::env::var("GITHUB_EVENT_NAME").as_deref() != Ok("workflow_dispatch")
@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if mode == Some("--disposable-ci-client") {
         broadcast_rebind()
     } else {
-        supervise(&args[1], &args[2])
+        supervise(&args[1], &args[2], &args[3])
     }
 }
 
@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 // stdin open, and requests graceful shutdown when the fixed fixture signals it.
 // A deadline and kill/reap fallback keep failure handling bounded.
 #[cfg(target_os = "linux")]
-fn supervise(config: &str, stop: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn supervise(config: &str, stop: &str, fence: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{self, Write};
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -41,8 +41,8 @@ fn supervise(config: &str, stop: &str) -> Result<(), Box<dyn std::error::Error>>
         .and_then(Path::parent)
         .ok_or_else(|| io::Error::other("missing target directory"))?
         .join("torii-lan-dhcp");
-    let mut child = Command::new(bin)
-        .arg(config)
+    let mut child = Command::new(&bin)
+        .args(["--fresh-fenced", fence, "--i-verified-unused-pool", config])
         .stdin(Stdio::piped())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -65,6 +65,22 @@ fn supervise(config: &str, stop: &str) -> Result<(), Box<dyn std::error::Error>>
                             io::Error::other(format!("DHCP service shutdown: {status}")).into()
                         );
                     }
+                    let dirty = std::fs::read(Path::new(fence).join("dirty.log"))?;
+                    if dirty.len() < b"TORII-DHCP-DIRTY\x01\n".len() + 16 {
+                        return Err(
+                            io::Error::other("fence lacks synced OFFER and ACK markers").into()
+                        );
+                    }
+                    let retry = Command::new(&bin)
+                        .args(["--fresh-fenced", fence, "--i-verified-unused-pool", config])
+                        .stdin(Stdio::null())
+                        .output()?;
+                    if retry.status.success()
+                        || !String::from_utf8_lossy(&retry.stderr).contains("exists")
+                    {
+                        return Err(io::Error::other("fenced restart was not refused").into());
+                    }
+                    println!("dhcp_lab_fenced_restart_refused=passed");
                     println!("dhcp_lab_foreground_shutdown=passed");
                     io::stdout().flush()?;
                     return Ok(());
