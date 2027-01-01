@@ -361,6 +361,41 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn restored_unreserved_lease_survives_another_client_then_renews() -> io::Result<()> {
+        let dir = root();
+        let mut original = SameBootStore::bootstrap(sessions(false), &dir)?;
+        assert_eq!(
+            &original
+                .handle(&packet(1, false))?
+                .ok_or_else(|| io::Error::other("offer"))?[16..20],
+            &[192, 168, 10, 2]
+        );
+        assert!(original.handle(&packet(1, true))?.is_some());
+        drop(original);
+        let mut reopened = SameBootStore::reopen(sessions(false), &dir)?;
+        let mut alternate = packet(2, false);
+        alternate.pop();
+        alternate.extend_from_slice(&[50, 4, 192, 168, 10, 2, 255]);
+        assert_eq!(
+            &reopened
+                .handle(&alternate)?
+                .ok_or_else(|| io::Error::other("alternate offer"))?[16..20],
+            &[192, 168, 10, 3]
+        );
+        let mut renew = packet(1, false);
+        renew[12..16].copy_from_slice(&[192, 168, 10, 2]);
+        renew[242] = 3;
+        let ack = reopened
+            .handle(&renew)?
+            .ok_or_else(|| io::Error::other("renew ACK"))?;
+        assert_eq!(&ack[16..20], &[192, 168, 10, 2]);
+        assert_eq!(&ack[240..243], &[53, 1, 5]);
+        drop(reopened);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn pending_or_temp_and_missing_state_reject_restart() -> io::Result<()> {
         let dir = root();
         drop(SameBootStore::bootstrap(sessions(false), &dir)?);

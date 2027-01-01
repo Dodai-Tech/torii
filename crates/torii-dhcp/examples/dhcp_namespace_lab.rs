@@ -152,6 +152,25 @@ fn supervise_persistent(
     }
     child.kill()?;
     child.wait()?;
+    // Occupying the service port makes a bind-before-restore regression fail
+    // with an address-in-use error instead of the expected checkpoint error.
+    let occupied = std::net::UdpSocket::bind("0.0.0.0:67")?;
+    let mismatch = Command::new(&exe)
+        .args(["--reopen-same-boot", state, &format!("{config}.mismatch")])
+        .stdin(Stdio::null())
+        .output()?;
+    if mismatch.status.success()
+        || !String::from_utf8_lossy(&mismatch.stderr).contains("InvalidCheckpoint")
+    {
+        return Err(io::Error::other(format!(
+            "mismatched reopen did not fail before bind: {}",
+            String::from_utf8_lossy(&mismatch.stderr)
+        ))
+        .into());
+    }
+    drop(occupied);
+    println!("dhcp_lab_same_boot_mismatch_prebind=passed");
+    io::stdout().flush()?;
     let mut reopened = Command::new(exe)
         .args(["--reopen-same-boot", state, config])
         .stdin(Stdio::piped())

@@ -36,6 +36,7 @@ def run-lab [server: string] {
     let log = ($dir | path join server.log)
     let fence = ($dir | path join fresh-fence)
     let client = ($dir | path join client.log)
+    let same_log = ($dir | path join same.log)
     let wrong_capture = ($dir | path join wrong-capture.log)
     # Fixed operator TOML, validated by the foreground binary before binding.
     let config = ($env.CURRENT_FILE | path dirname | path join fixtures dhcp-lab.toml | path expand)
@@ -134,9 +135,11 @@ def run-lab [server: string] {
         # Distinct unused pool: the earlier fenced phase still has a live lease.
         let same_config = ($dir | path join same-config.toml)
         open --raw $config | str replace 'pool_start = "192.168.10.20"' 'pool_start = "192.168.10.21"' | str replace 'capacity = 11' 'capacity = 10' | save $same_config
+        open --raw $same_config | str replace '192.168.10.53' '192.168.10.54' | save $"($same_config).mismatch"
         let same_lease = '192.168.10.21|255.255.255.0|192.168.10.1|192.168.10.53'
+        let alternate_lease = '192.168.10.22|255.255.255.0|192.168.10.1|192.168.10.53'
+        let alternate_result = ($dir | path join alternate-result)
         let trigger = ($dir | path join restart-trigger)
-        let same_log = ($dir | path join same.log)
         let same_result = ($dir | path join same-result)
         let same_renew = ($dir | path join same-renew)
         let same_pid = ($dir | path join same.pid)
@@ -164,6 +167,23 @@ def run-lab [server: string] {
             sleep 100ms
         }
         require $reopened 'same-boot service did not reopen'
+        require ((open --raw $same_log) | str contains 'dhcp_lab_same_boot_mismatch_prebind=passed') 'mismatched config pre-bind rejection missing'
+        print 'dhcp_lab_same_boot_mismatch_prebind=passed'
+        # A distinct macvlan has its own MAC-only DHCP identity. It must acquire
+        # the next free address even though it requests the persisted .21.
+        # The original udhcpc remains alive and does not share the alternate MAC.
+        checked [ip -n $names.lan link add link eth0 name alt0 type macvlan mode bridge] | ignore
+        checked [ip -n $names.lan link set dev alt0 address 02:54:00:12:34:57] | ignore
+        let original_mac = (checked [ip -n $names.lan -o link show dev eth0])
+        require (not ($original_mac | str contains '02:54:00:12:34:57')) 'alternate MAC matches original'
+        checked [ip -n $names.lan link set alt0 up] | ignore
+        let alternate = (with-env {TORII_DHCP_RESULT: $alternate_result} {
+            do { ^ip netns exec $names.lan timeout 15s busybox udhcpc -f -q -n -t 5 -T 2 -B -C -i alt0 -r 192.168.10.21 -s $hook } | complete
+        })
+        require ($alternate.exit_code == 0) $"alternate client failed: ($alternate.stdout) ($alternate.stderr)"
+        require ($alternate_result | path exists) 'alternate client received no bound callback'
+        require ((open --raw $alternate_result | str trim) == $alternate_lease) 'alternate client did not receive distinct free lease'
+        print 'dhcp_lab_same_boot_distinct_identity=passed'
         let spid = (open --raw $same_pid | str trim)
         require ($spid =~ '^[0-9]+$') 'invalid same-boot client PID'
         checked [kill -USR1 $spid] | ignore
@@ -181,7 +201,7 @@ def run-lab [server: string] {
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
     if not $result.ok {
-        for file in [$log $client $wrong_capture] { if ($file | path exists) { print -e (open --raw $file) } }
+        for file in [$log $client $wrong_capture $same_log] { if ($file | path exists) { print -e (open --raw $file) } }
     }
     mut failures = []
     for name in ($created | reverse) {
