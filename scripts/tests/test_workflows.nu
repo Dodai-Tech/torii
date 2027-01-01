@@ -28,7 +28,7 @@ const NIGHTLIES = [[file github gitea];
     ["fuzz.yml" "0 4 * * *" "0 4 * * *"]]
 
 def "test workflows: both hosts have the same workflows" [] {
-    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml" "dhcp-lab.yml" "input-lab.yml" "controller-linux.yml" "wan-dhcp-lab.yml" "vlan-lab.yml" "ipv6-block-lab.yml" "headless-linux.yml" "policy-bundle-lab.yml"])
+    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml" "dhcp-lab.yml" "input-lab.yml" "controller-linux.yml" "wan-dhcp-lab.yml" "vlan-lab.yml" "ipv6-block-lab.yml" "headless-linux.yml" "policy-bundle-lab.yml" "console-linux.yml"])
     assert equal $gh (workflows ".gitea" | where $it != "actions-update.yml")
 }
 
@@ -76,6 +76,38 @@ def "test workflows: gateway process restart is unprivileged Linux only" [] {
     validate_runner linux '1000'
     assert error { validate_runner linux '0' }
     assert error { validate_runner macos '1000' }
+}
+
+def "test workflows: the Console gate is a separate hosted Linux job" [] {
+    let wf = open (root | path join .github workflows console-linux.yml)
+    assert equal (($wf.on | columns) | sort) [pull_request push workflow_dispatch]
+    assert equal $wf.permissions.contents "read"
+    assert equal $wf.jobs.desktop.runs-on "ubuntu-24.04"
+    # The Console manifest declares its own rust-version: the job runs on it.
+    let rust = $wf.jobs.desktop.steps | where {|s| ($s.with?.toolchain? | default null) != null } | first
+    let msrv = (open (root | path join experiments torii-console Cargo.toml)).package.rust-version
+    assert equal $rust.uses "dtolnay/rust-toolchain@master"
+    assert equal ($rust.with.toolchain | into string) $msrv
+    assert equal $rust.with.components "rustfmt,clippy"
+    # apt installs before anything compiles; the gate is one Nushell entry point.
+    assert equal ($wf.jobs.desktop.steps | where {|s| $s.run? != null } | get run) ["nu scripts/ci/apt.nu" "nu scripts/ci/console_linux.nu"]
+}
+
+def "test workflows: the Console gate is GitHub only and keeps its own policy" [] {
+    assert (not ((root | path join .gitea workflows console-linux.yml) | path exists)) "the Console gate does not run on the owner's Gitea runners"
+    # A separate workspace: the root gate must never gain a GUI dependency.
+    assert (not ((open --raw (root | path join Cargo.toml)) | str contains "torii-console")) "the Console stays out of the root workspace"
+    let script = (open --raw (root | path join scripts ci console_linux.nu))
+    for c in [
+        "cargo fmt --manifest-path experiments/torii-console/Cargo.toml --all -- --check"
+        "cargo clippy --locked --manifest-path experiments/torii-console/Cargo.toml --all-targets -- -D warnings"
+        "cargo test --locked --manifest-path experiments/torii-console/Cargo.toml"
+        "cargo deny --manifest-path experiments/torii-console/Cargo.toml --config experiments/torii-console/deny.toml check"
+    ] { assert ($script | str contains $c) $"the Console gate runs ($c)" }
+    # Only the documented, build-only ttf-parser exception; never a wider waiver.
+    let deny = open (root | path join experiments torii-console deny.toml)
+    assert equal $deny.advisories.ignore ["RUSTSEC-2026-0192"]
+    assert equal $deny.bans.wildcards "deny"
 }
 
 def "test workflows: policy bundle lab is manual and hosted only" [] {

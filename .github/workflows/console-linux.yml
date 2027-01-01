@@ -1,0 +1,64 @@
+name: Console (Linux desktop)
+
+# The Console is a separate workspace, so the root CI never compiles it: this
+# is the only job that builds, tests and audits the Fusuma desktop host.
+# Hosted Ubuntu runners only; nothing here binds a socket, opens a window,
+# reads a gateway snapshot or touches the owner's machines.
+on:
+  push:
+    branches: [main, master, develop]
+    paths:
+      - "experiments/torii-console/**"
+      - "crates/**"
+      - "scripts/ci/console_linux.nu"
+      - "scripts/ci/apt.nu"
+      - "scripts/project.nu"
+      - "scripts/tools.nu"
+      - ".github/workflows/console-linux.yml"
+  pull_request:
+    paths:
+      - "experiments/torii-console/**"
+      - "crates/**"
+      - "scripts/ci/console_linux.nu"
+      - "scripts/ci/apt.nu"
+      - "scripts/project.nu"
+      - "scripts/tools.nu"
+      - ".github/workflows/console-linux.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    name: desktop (Rust 1.90)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # @master + toolchain, not @1.90: Dependabot would bump a version ref.
+      # The Console manifest declares its own rust-version; the gate runs on it.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.90"
+          components: rustfmt,clippy
+      # The Console keeps its own target directory: cache that, not the root one.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: experiments/torii-console -> target
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Install system packages
+        run: nu scripts/ci/apt.nu
+      - name: Console format, Clippy, tests and dependency policy
+        run: nu scripts/ci/console_linux.nu
