@@ -5,7 +5,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use torii::coordinator::{Clock, Coordinator, Executor};
 use torii::transaction::Phase;
 
@@ -13,6 +13,8 @@ const SOURCE: &str = include_str!("../../../../examples/gateway.toml");
 const IP: &str = "/usr/sbin/ip";
 const NFT: &str = "/usr/sbin/nft";
 const WAIT: Duration = Duration::from_secs(30);
+const WATCHDOG_EXPIRY: Duration = Duration::from_secs(8);
+const WATCHDOG_BOUND: Duration = Duration::from_secs(35);
 
 fn guard() -> io::Result<()> {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
@@ -99,10 +101,15 @@ fn verify_worker(id: u32) -> io::Result<PathBuf> {
     }
     Ok(dir)
 }
-struct FixedClock;
-impl Clock for FixedClock {
+struct MonotonicClock(Instant);
+impl Clock for MonotonicClock {
     fn now(&mut self) -> u64 {
-        0
+        self.0.elapsed().as_secs()
+    }
+}
+impl MonotonicClock {
+    fn new() -> Self {
+        Self(Instant::now())
     }
 }
 fn fixed_batch(config: &torii::Config) -> io::Result<String> {
@@ -141,29 +148,38 @@ fn worker(mode: &str) -> io::Result<()> {
     let journal = dir.join("journal.toml");
     let lock = || torii_gateway::exclusion::GatewayLock::acquire(&dir, &journal);
     match mode {
-        "candidate" => {
+        "candidate" | "confirmed" => {
             let mut coordinator = Coordinator::initialize_guarded(
                 &journal,
                 1,
                 SOURCE.to_owned(),
                 FixedExecutor,
-                FixedClock,
+                MonotonicClock::new(),
                 lock,
             )?;
             let candidate = SOURCE.replace("192.168.10.1", "192.168.11.1");
-            coordinator.begin(1, 2, &candidate, 10)?;
+            coordinator.begin(1, 2, &candidate, WATCHDOG_EXPIRY.as_secs())?;
             if coordinator.phase() != Phase::AwaitingConfirmation {
                 return Err(io::Error::other("candidate not awaiting confirmation"));
             }
-            println!("service_candidate_ready");
+            if mode == "confirmed" {
+                coordinator.confirm_durable(2)?;
+                println!("service_confirmed_ready");
+            } else {
+                println!("service_candidate_ready");
+            }
             io::stdout().flush()?;
             loop {
                 std::thread::park();
             }
         }
         "recover" => {
-            let coordinator =
-                Coordinator::recover_guarded(&journal, FixedExecutor, FixedClock, lock)?;
+            let coordinator = Coordinator::recover_durable_guarded(
+                &journal,
+                FixedExecutor,
+                MonotonicClock::new(),
+                lock,
+            )?;
             if coordinator.phase() != Phase::Idle {
                 return Err(io::Error::other("recovery not idle"));
             }
@@ -338,6 +354,18 @@ impl Drop for Fixture {
 
 #[path = "../lab_firewall/fixture_check.rs"]
 mod fixture_check;
+fn time_until_expiry(elapsed: Duration) -> Duration {
+    WATCHDOG_EXPIRY.saturating_sub(elapsed)
+}
+fn wait_expiry(ready: Instant) {
+    loop {
+        let remaining = time_until_expiry(ready.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining);
+    }
+}
 fn scenario(f: &mut Fixture, id: u32) -> io::Result<()> {
     let gateway = namespace(id);
     let lan = format!("{gateway}-lan");
@@ -407,6 +435,7 @@ fn scenario(f: &mut Fixture, id: u32) -> io::Result<()> {
 
     let mut service = Service::spawn(&gateway, "candidate")?;
     service.expect("service_candidate_ready")?;
+    let ready = Instant::now();
     let persisted = torii::recovery::load(&f.dir.join("journal.toml"))?;
     if persisted.last_good_revision() != 1
         || persisted.candidate_revision() != 2
@@ -420,6 +449,17 @@ fn scenario(f: &mut Fixture, id: u32) -> io::Result<()> {
     ping(&lan, "198.18.0.2", false)?;
     wan_denied(&wan)?;
     println!("lab_service_candidate=passed");
+
+    // The independently running harness acts as the watchdog. Its deadline starts
+    // *after* the service reports readiness, so waiting the full interval cannot
+    // precede the worker clock's deadline (which started before the apply).
+    wait_expiry(ready);
+    if ready.elapsed() < WATCHDOG_EXPIRY || service.child.try_wait()?.is_some() {
+        return Err(io::Error::other(
+            "watchdog expired early or service was not stalled",
+        ));
+    }
+    println!("lab_watchdog_expired_stalled=passed");
 
     // Ready means the only nft command was synchronously acknowledged and reaped;
     // the service is parked and cannot submit more requests. Kill the full group,
@@ -449,7 +489,59 @@ fn scenario(f: &mut Fixture, id: u32) -> io::Result<()> {
     ping(&lan, "192.168.10.1", true)?;
     ping(&lan, "198.18.0.2", true)?;
     wan_denied(&wan)?;
+    if ready.elapsed() > WATCHDOG_BOUND {
+        return Err(io::Error::other("watchdog restoration exceeded time bound"));
+    }
     println!("lab_service_startup_recovery=passed");
+    println!("lab_watchdog_restoration_bounded=passed");
+
+    verify_confirmed_watchdog(f, &gateway, &lan, &wan, &candidate)?;
+    Ok(())
+}
+fn verify_confirmed_watchdog(
+    f: &Fixture,
+    gateway: &str,
+    lan: &str,
+    wan: &str,
+    candidate: &str,
+) -> io::Result<()> {
+    // A second round records a durable confirmation before the same stalled
+    // deadline. The watchdog still restarts the stalled service; durable
+    // recovery must restore the *confirmed candidate*, never the old baseline.
+    std::fs::remove_file(f.dir.join("journal.toml"))?;
+    let mut confirmed = Service::spawn(gateway, "confirmed")?;
+    confirmed.expect("service_confirmed_ready")?;
+    let confirmed_ready = Instant::now();
+    if table(gateway)? != candidate {
+        return Err(io::Error::other("confirmed candidate table differs"));
+    }
+    wait_expiry(confirmed_ready);
+    if confirmed_ready.elapsed() < WATCHDOG_EXPIRY || confirmed.child.try_wait()?.is_some() {
+        return Err(io::Error::other(
+            "confirmed service was not stalled at expiry",
+        ));
+    }
+    confirmed.kill()?;
+    if !ip(&["netns", "pids", gateway])?.trim().is_empty() {
+        return Err(io::Error::other("confirmed service not quiescent"));
+    }
+    if table(gateway)? != candidate {
+        return Err(io::Error::other("confirmed table changed after death"));
+    }
+    let mut recovery = Service::spawn(gateway, "recover")?;
+    recovery.expect("service_recovered")?;
+    recovery.finish()?;
+    if !ip(&["netns", "pids", gateway])?.trim().is_empty()
+        || table(gateway)? != candidate
+        || confirmed_ready.elapsed() > WATCHDOG_BOUND
+    {
+        return Err(io::Error::other(
+            "confirmed candidate lost or recovery timed out",
+        ));
+    }
+    ping(lan, "198.18.0.2", false)?;
+    wan_denied(wan)?;
+    println!("lab_watchdog_confirmed_preserved=passed");
     Ok(())
 }
 pub(super) fn main() -> io::Result<()> {
@@ -483,7 +575,22 @@ pub(super) fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SOURCE, fixed_batch};
+    use super::{SOURCE, WATCHDOG_EXPIRY, fixed_batch, time_until_expiry};
+    use std::time::Duration;
+
+    #[test]
+    fn watchdog_deadline_does_not_expire_before_full_ready_interval() {
+        assert_eq!(time_until_expiry(Duration::ZERO), WATCHDOG_EXPIRY);
+        assert_eq!(
+            time_until_expiry(WATCHDOG_EXPIRY - Duration::from_millis(1)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(time_until_expiry(WATCHDOG_EXPIRY), Duration::ZERO);
+        assert_eq!(
+            time_until_expiry(WATCHDOG_EXPIRY + Duration::from_secs(10)),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn executor_accepts_only_the_two_fixed_rendered_policies()
