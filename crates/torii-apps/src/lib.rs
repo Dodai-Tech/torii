@@ -3,3 +3,5 @@ pub mod apps;
 pub mod incus;
 
 pub mod dns_adoption;
+
+pub mod dns_proxy_policy;
