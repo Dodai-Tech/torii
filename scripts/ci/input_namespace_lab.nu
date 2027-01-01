@@ -63,6 +63,8 @@ def run-lab [fixture: string] {
         checked [ip -n $names.gateway addr add 192.168.10.254/24 dev eth1] | ignore
         checked [ip -n $names.gateway addr add 198.18.0.1/24 dev eth0] | ignore
         checked [ip -n $names.allowed addr add 192.168.10.2/24 dev eth0] | ignore
+        # Route only the limited broadcast needed by the fixed DHCP probe.
+        checked [ip -n $names.allowed route add broadcast 255.255.255.255/32 dev eth0] | ignore
         checked [ip -n $names.other addr add 192.168.10.3/24 dev eth0] | ignore
         checked [ip -n $names.wan addr add 198.18.0.2/24 dev eth0] | ignore
         $jobs = ($jobs | append (job spawn { ^ip netns exec $names.gateway $fixture serve out+err> $log }))
