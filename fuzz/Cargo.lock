@@ -643,8 +643,10 @@ dependencies = [
 name = "torii-apps"
 version = "0.1.0"
 dependencies = [
+ "nix",
  "schemars",
  "serde",
+ "serde_json",
  "toml",
 ]
 

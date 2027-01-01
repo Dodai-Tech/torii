@@ -1,0 +1,453 @@
+//! Bounded, explicitly invoked, read-only inspection of a local Incus socket.
+//!
+//! This is not a [`crate::incus::backend::Transport`]. In particular, an observation
+//! cannot establish quiescence, isolation, image provenance, or a revision
+//! precondition for a lifecycle transition.
+
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::backend::LocalEndpoint;
+
+const MAX_HEADER: usize = 8192;
+const MAX_BODY: usize = 262_144;
+const DEADLINE: Duration = Duration::from_secs(3);
+
+/// Result of evaluating effective isolation. No configuration is yet supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveAssessment {
+    /// A complete isolation and quiescence assessment has not been implemented.
+    Unsupported,
+}
+
+/// An informational observation, never evidence that lifecycle actions are safe.
+#[derive(Debug)]
+pub struct Inspection {
+    /// Effective isolation cannot currently be established.
+    pub assessment: EffectiveAssessment,
+    /// Reported instance name.
+    pub name: String,
+    /// Reported runtime state; daemon-specific strings are not interpreted.
+    pub status: String,
+    /// Reported effective configuration; unrecognized keys are preserved.
+    pub expanded_config: Value,
+    /// Reported effective devices; unrecognized keys are preserved.
+    pub expanded_devices: Value,
+}
+
+/// Inspect one existing instance through a trusted local Unix endpoint.
+///
+/// Both the socket's owner and the connected peer's kernel-reported UID must
+/// equal `expected_uid`. The endpoint and every ancestor must reside in a
+/// caller-trusted, non-replaceable directory. UID and API identity checks do
+/// not authenticate a particular daemon executable, and a malicious process
+/// running as that UID can impersonate it. Do not use this API for lifecycle
+/// authorization or with an untrusted daemon. No connection is made until this
+/// function is called, and it sends only the two fixed GET requests.
+///
+/// # Errors
+/// Fails closed for untrusted endpoints, peer credentials, unsupported daemon
+/// identity, malformed or oversized responses, unknown instance type, and I/O.
+/// The result is informational only: effective isolation remains unsupported.
+pub fn inspect(endpoint: &LocalEndpoint, expected_uid: u32, name: &str) -> io::Result<Inspection> {
+    if name.is_empty()
+        || name.len() > 63
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || !name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !name
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return Err(invalid("invalid instance name"));
+    }
+    let deadline = Instant::now() + DEADLINE;
+    let api: Envelope<Api> = request(endpoint, expected_uid, "/1.0", deadline)?;
+    if api.metadata.api_version != "1.0"
+        || api.metadata.auth != "trusted"
+        || api.metadata.environment.server != "incus"
+    {
+        return Err(invalid("unsupported Incus server identity"));
+    }
+    let item: Envelope<Instance> = request(
+        endpoint,
+        expected_uid,
+        &format!("/1.0/instances/{name}"),
+        deadline,
+    )?;
+    if item.metadata.name != name
+        || item.metadata.instance_type != "container"
+        || !item.metadata.expanded_config.is_object()
+        || !item.metadata.expanded_devices.is_object()
+    {
+        return Err(invalid("unsupported instance or incomplete effective data"));
+    }
+    Ok(Inspection {
+        assessment: EffectiveAssessment::Unsupported,
+        name: item.metadata.name,
+        status: item.metadata.status,
+        expanded_config: item.metadata.expanded_config,
+        expanded_devices: item.metadata.expanded_devices,
+    })
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    #[serde(rename = "type")]
+    kind: String,
+    status_code: u16,
+    metadata: T,
+}
+#[derive(Deserialize)]
+struct Api {
+    api_version: String,
+    auth: String,
+    environment: Environment,
+}
+#[derive(Deserialize)]
+struct Environment {
+    server: String,
+}
+#[derive(Deserialize)]
+struct Instance {
+    name: String,
+    #[serde(rename = "type")]
+    instance_type: String,
+    status: String,
+    expanded_config: Value,
+    expanded_devices: Value,
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "inspection deadline exceeded"))
+}
+
+fn open(endpoint: &LocalEndpoint, expected_uid: u32) -> io::Result<UnixStream> {
+    let before = std::fs::symlink_metadata(endpoint.path())?;
+    if !before.file_type().is_socket() || before.uid() != expected_uid || before.mode() & 0o002 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted socket",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )
+    .map_err(io::Error::other)?;
+    #[cfg(target_os = "macos")]
+    let fd = {
+        use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+        let fd = socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::empty(),
+            None,
+        )
+        .map_err(io::Error::other)?;
+        fcntl(&fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(io::Error::other)?;
+        fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(io::Error::other)?;
+        fd
+    };
+    let address = UnixAddr::new(endpoint.path()).map_err(io::Error::other)?;
+    // Fail closed rather than wait if the local listen backlog is full.
+    connect(fd.as_raw_fd(), &address).map_err(|e| io::Error::other(format!("connect: {e}")))?;
+    let stream = UnixStream::from(fd);
+    #[cfg(target_os = "linux")]
+    let uid = nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)
+        .map_err(io::Error::other)?
+        .uid();
+    #[cfg(target_os = "macos")]
+    let uid = nix::unistd::getpeereid(&stream)
+        .map_err(|e| io::Error::other(format!("peer credentials: {e}")))?
+        .0
+        .as_raw();
+    let after = std::fs::symlink_metadata(endpoint.path())?;
+    if uid != expected_uid
+        || before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || !after.file_type().is_socket()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket peer identity mismatch",
+        ));
+    }
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| io::Error::other(format!("blocking mode: {e}")))?;
+    Ok(stream)
+}
+
+fn request<T: for<'de> Deserialize<'de>>(
+    endpoint: &LocalEndpoint,
+    expected_uid: u32,
+    path: &str,
+    deadline: Instant,
+) -> io::Result<Envelope<T>> {
+    remaining(deadline)?;
+    let mut stream = open(endpoint, expected_uid)?;
+    stream
+        .set_write_timeout(Some(remaining(deadline)?.min(Duration::from_millis(500))))
+        .map_err(|e| io::Error::other(format!("write timeout: {e}")))?;
+    stream.set_read_timeout(Some(remaining(deadline)?.min(Duration::from_millis(500))))?;
+    stream.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
+    )?;
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        if header.len() == MAX_HEADER {
+            return Err(invalid("HTTP header exceeds limit"));
+        }
+        remaining(deadline)?;
+        let mut byte = [0];
+        stream.read_exact(&mut byte)?;
+        header.push(byte[0]);
+    }
+    let text = std::str::from_utf8(&header).map_err(io::Error::other)?;
+    let mut lines = text.split("\r\n");
+    if lines.next() != Some("HTTP/1.1 200 OK") {
+        return Err(invalid("unsupported HTTP status"));
+    }
+    let mut length = None;
+    for line in lines.filter(|line| !line.is_empty()) {
+        let (key, value) = line
+            .split_once(':')
+            .ok_or_else(|| invalid("malformed HTTP header"))?;
+        if key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return Err(invalid("malformed HTTP header"));
+        }
+        if key.eq_ignore_ascii_case("content-encoding") {
+            return Err(invalid("content encoding unsupported"));
+        }
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(invalid("transfer encoding unsupported"));
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(invalid("duplicate content length"));
+            }
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("invalid content length"));
+            }
+            let value = value.parse::<usize>().map_err(io::Error::other)?;
+            if value > MAX_BODY {
+                return Err(invalid("body exceeds limit"));
+            }
+            length = Some(value);
+        }
+    }
+    let mut body = vec![0; length.ok_or_else(|| invalid("missing content length"))?];
+    let mut offset = 0;
+    while offset < body.len() {
+        remaining(deadline)?;
+        let read = stream.read(&mut body[offset..])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated body",
+            ));
+        }
+        offset += read;
+    }
+    let response: Envelope<T> = serde_json::from_slice(&body).map_err(io::Error::other)?;
+    if response.kind != "sync" || response.status_code != 200 {
+        return Err(invalid("unsupported Incus response"));
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::net::UnixListener,
+        sync::atomic::{AtomicU64, Ordering},
+        thread,
+    };
+
+    const API: &str = r#"{"type":"sync","status_code":200,"metadata":{"api_version":"1.0","auth":"trusted","environment":{"server":"incus"}}}"#;
+    const INSTANCE: &str = r#"{"type":"sync","status_code":200,"metadata":{"name":"app-1","type":"container","status":"Running","expanded_config":{"security.privileged":"false"},"expanded_devices":{"root":{"type":"disk"}}}}"#;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fn fixture(
+        responses: Vec<String>,
+    ) -> (
+        LocalEndpoint,
+        u32,
+        std::path::PathBuf,
+        thread::JoinHandle<Vec<String>>,
+    ) {
+        let dir = std::path::Path::new("/tmp").join(format!(
+            "tii-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("incus.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let uid = std::fs::symlink_metadata(&path).unwrap().uid();
+        listener.set_nonblocking(true).unwrap();
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for response in responses {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut client = loop {
+                    match listener.accept() {
+                        Ok((client, _)) => break client,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(error) => panic!("fixture accept failed: {error}"),
+                    }
+                };
+                client.set_nonblocking(false).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    client.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                let _ = client.write_all(response.as_bytes());
+            }
+            requests
+        });
+        (LocalEndpoint::new(path).unwrap(), uid, dir, handle)
+    }
+    fn reply(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+    #[test]
+    fn fake_daemon_serves_only_fixed_gets_and_does_not_assert_isolation() {
+        let (endpoint, uid, dir, server) = fixture(vec![reply(API), reply(INSTANCE)]);
+        let observed = inspect(&endpoint, uid, "app-1").unwrap();
+        assert_eq!(observed.assessment, EffectiveAssessment::Unsupported);
+        assert_eq!(observed.name, "app-1");
+        assert_eq!(observed.status, "Running");
+        assert_eq!(observed.expanded_config["security.privileged"], "false");
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests,
+            [
+                "GET /1.0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                "GET /1.0/instances/app-1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn rejects_bad_http_and_wrong_daemon_identity() {
+        let bad = [
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n"
+                .to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 262145\r\n\r\n".to_string(),
+            reply(&API.replace("incus", "other")),
+        ];
+        for response in bad {
+            let (endpoint, uid, dir, server) = fixture(vec![response]);
+            assert!(inspect(&endpoint, uid, "app-1").is_err());
+            assert_eq!(server.join().unwrap().len(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+    #[test]
+    fn rejects_mismatched_names_and_incomplete_effective_properties() {
+        for body in [
+            INSTANCE.replace("app-1", "other"),
+            INSTANCE.replace("expanded_devices", "devices"),
+            INSTANCE.replace("container", "virtual-machine"),
+        ] {
+            let (endpoint, uid, dir, server) = fixture(vec![reply(API), reply(&body)]);
+            assert!(inspect(&endpoint, uid, "app-1").is_err());
+            assert_eq!(server.join().unwrap().len(), 2);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+    #[test]
+    fn slow_daemon_is_bounded_and_world_writable_socket_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::path::Path::new("/tmp").join(format!("tii-slow-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("socket");
+        let listener = UnixListener::bind(&path).unwrap();
+        let uid = std::fs::symlink_metadata(&path).unwrap().uid();
+        let endpoint = LocalEndpoint::new(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            inspect(&endpoint, uid, "app-1").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            inspect(&endpoint, uid.wrapping_add(1), "app-1")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let thread = thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut input = [0; 128];
+            let _ = client.read(&mut input).unwrap();
+            thread::sleep(Duration::from_millis(800));
+        });
+        let start = Instant::now();
+        assert!(inspect(&endpoint, uid, "app-1").is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_unsafe_path_and_invalid_name_before_connect() {
+        let dir = std::env::temp_dir().join(format!(
+            "torii-inspection-not-socket-{}",
+            std::process::id()
+        ));
+        std::fs::write(&dir, "not a socket").unwrap();
+        let endpoint = LocalEndpoint::new(&dir).unwrap();
+        let uid = std::fs::symlink_metadata(&dir).unwrap().uid();
+        assert!(inspect(&endpoint, uid, "app-1").is_err());
+        assert!(inspect(&endpoint, uid, "../bad").is_err());
+        std::fs::remove_file(dir).unwrap();
+    }
+}
