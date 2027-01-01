@@ -36,9 +36,10 @@ fn slots(addresses: &str, routes: &str) -> io::Result<(bool, bool)> {
                 && entry["local"] == "198.18.0.20"
                 && entry["prefixlen"] == 24
                 && entry["scope"] == "global"
-                && entry["flags"]
-                    .as_array()
-                    .is_some_and(|flags| flags.len() == 1 && flags[0] == "noprefixroute") =>
+                && (entry["noprefixroute"] == true
+                    || entry["flags"]
+                        .as_array()
+                        .is_some_and(|flags| flags.len() == 1 && flags[0] == "noprefixroute")) =>
         {
             true
         }
@@ -82,7 +83,13 @@ fn observe(
     address_owner: u64,
     route_owner: u64,
 ) -> io::Result<Observation> {
-    let (address, route) = slots(&raw.0, &raw.1)?;
+    let (address, route) = slots(&raw.0, &raw.1).inspect_err(|_| {
+        // These are fixed synthetic addresses in a disposable namespace.
+        eprintln!(
+            "ownership fixture observation rejected: address={:.1024}; routes={:.2048}",
+            raw.0, raw.1
+        );
+    })?;
     Ok(Observation {
         scope,
         token,
@@ -250,6 +257,9 @@ mod tests {
         let address = r#"[{"ifname":"eth0","addr_info":[{"family":"inet","local":"198.18.0.20","prefixlen":24,"scope":"global","flags":["noprefixroute"]}]}]"#;
         let route = r#"[{"dst":"default","gateway":"198.18.0.1","dev":"eth0","table":100,"flags":["onlink"]}]"#;
         assert_eq!(slots(address, route).ok(), Some((true, true)));
+        let address_bool =
+            address.replace(r#""flags":["noprefixroute"]"#, r#""noprefixroute":true"#);
+        assert_eq!(slots(&address_bool, route).ok(), Some((true, true)));
         let duplicate = format!(
             "[{},{}]",
             &route[1..route.len() - 1],
