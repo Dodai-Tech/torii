@@ -95,7 +95,12 @@ mod tests {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "wan_reconcile_lab/ownership.rs"]
+mod ownership;
+
+#[cfg(target_os = "linux")]
 mod linux {
+    use super::ownership;
     use super::{Mode, fixture_mode, read_record};
     use std::{
         cell::RefCell,
@@ -110,11 +115,11 @@ mod linux {
     };
     use torii_dhcp::wan_reconcile::{Configuration, Executor, Reconciler, Scope};
 
-    const ADDRESS: &str = "198.18.0.20/24";
-    const ROUTER: &str = "198.18.0.1";
+    pub(super) const ADDRESS: &str = "198.18.0.20/24";
+    pub(super) const ROUTER: &str = "198.18.0.1";
     const UNRELATED: &str = "203.0.113.5/32";
 
-    fn ip(args: &[&str]) -> io::Result<String> {
+    pub(super) fn ip(args: &[&str]) -> io::Result<String> {
         let output = Command::new("ip").args(args).output()?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
@@ -125,7 +130,7 @@ mod linux {
         String::from_utf8(output.stdout).map_err(io::Error::other)
     }
 
-    fn state(present: bool) -> io::Result<()> {
+    pub(super) fn state(present: bool) -> io::Result<()> {
         let addresses = ip(&["-4", "-o", "address", "show", "dev", "eth0"])?;
         let unrelated = ip(&["-4", "-o", "address", "show", "dev", "lo"])?;
         let owned_route = ip(&["-4", "route", "show", "table", "all"])?;
@@ -492,6 +497,7 @@ mod linux {
             return Err(io::Error::other("DNS slot not cleared on withdrawal").into());
         }
         println!("wan_reconcile_eof_withdrawal=passed");
+        ownership::exercise(index)?;
         Ok(())
     }
 }
