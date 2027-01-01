@@ -91,9 +91,13 @@ def 'main hosted' [] {
     cd $root
     ^cargo build --locked
     ^cargo build --locked --example lab_firewall
+    ^cargo test --locked -p torii --example service_restart_lab
+    ^cargo build --locked --example service_restart_lab
     ^sudo $nu.current-exe $script --disposable-vm
     let executor = ($root | path join target debug examples lab_firewall)
     ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $executor --disposable-ci-vm
+    let restart = ($root | path join target debug examples service_restart_lab)
+    ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $restart --disposable-ci-vm
 }
 
 def main [--disposable-vm, --torii: path] {
