@@ -12,10 +12,13 @@ repository.workspace = true
 
 [dependencies]
 torii-config.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix.workspace = true
+nix = { workspace = true, features = ["time"] }
 pnet_datalink.workspace = true
+crc32fast = "1.5"
 
 [lints]
 workspace = true

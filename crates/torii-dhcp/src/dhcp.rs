@@ -10,7 +10,7 @@ use std::net::Ipv4Addr;
 use crate::Config;
 
 /// Validated inclusive address pool for one gateway LAN.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Pool {
     start: Ipv4Addr,
     end: Ipv4Addr,

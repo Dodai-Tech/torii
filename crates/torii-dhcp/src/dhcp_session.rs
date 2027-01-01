@@ -52,7 +52,7 @@ impl From<PoolError> for SessionError {
 }
 
 /// Caller-supplied limits and identity of this offline DHCP server.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Settings {
     /// Server identifier included in replies.
     pub server: Ipv4Addr,
@@ -82,19 +82,21 @@ pub struct Reservation {
     pub address: Ipv4Addr,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FixedReservation {
     identity: Vec<u8>,
     address: Ipv4Addr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Phase {
     Offered,
     Committed,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     identity: Vec<u8>,
     xid: [u8; 4],
@@ -159,8 +161,119 @@ impl SessionHandoff {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(serde::Serialize)]
+struct CheckpointConfig<'a> {
+    pool: Pool,
+    settings: Settings,
+    network: &'a Option<NetworkOptions>,
+    reservations: &'a [FixedReservation],
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    version: u8,
+    boot_id: String,
+    captured: u64,
+    config: Vec<u8>,
+    entries: Vec<Entry>,
+}
+
 impl Sessions {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", test))]
+    fn checkpoint_config(&self) -> Result<Vec<u8>, SessionError> {
+        serde_json::to_vec(&CheckpointConfig {
+            pool: self.pool,
+            settings: self.settings,
+            network: &self.network,
+            reservations: &self.reservations,
+        })
+        .map_err(|_| SessionError::InvalidCheckpoint)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn checkpoint(&self, boot_id: &str, now: u64) -> Result<Vec<u8>, SessionError> {
+        #[derive(serde::Serialize)]
+        struct Borrowed<'a> {
+            version: u8,
+            boot_id: &'a str,
+            captured: u64,
+            config: Vec<u8>,
+            entries: &'a [Entry],
+        }
+        if self.last_now.is_some_and(|last| now < last) {
+            return Err(SessionError::ClockRegression);
+        }
+        serde_json::to_vec(&Borrowed {
+            version: 1,
+            boot_id,
+            captured: now,
+            config: self.checkpoint_config()?,
+            entries: &self.entries,
+        })
+        .map_err(|_| SessionError::InvalidCheckpoint)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn restore_checkpoint(
+        mut self,
+        bytes: &[u8],
+        boot_id: &str,
+        now: u64,
+    ) -> Result<Self, SessionError> {
+        if !self.is_pristine() {
+            return Err(SessionError::InvalidCheckpoint);
+        }
+        let saved: Checkpoint =
+            serde_json::from_slice(bytes).map_err(|_| SessionError::InvalidCheckpoint)?;
+        if saved.version != 1
+            || saved.boot_id != boot_id
+            || saved.config != self.checkpoint_config()?
+            || saved.captured > now
+            || saved.entries.len() > self.settings.capacity
+            || saved.entries.len() > MAX_SESSIONS
+        {
+            return Err(SessionError::InvalidCheckpoint);
+        }
+        let mut identities = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        for entry in &saved.entries {
+            let identity_valid = match entry.identity.as_slice() {
+                [0, _, _, _, _, _, _] => true,
+                [1, id @ ..] => !id.is_empty() && id.len() <= 255,
+                _ => false,
+            };
+            let limit = match entry.phase {
+                Phase::Offered => self.settings.offer_seconds,
+                Phase::Committed => self.settings.lease_seconds,
+            };
+            if !identity_valid
+                || !identities.insert(&entry.identity)
+                || !addresses.insert(entry.address)
+                || !self.pool.allocates(entry.address)
+                || entry.expires <= saved.captured
+                || entry.expires - saved.captured > u64::from(limit)
+                || (entry.phase == Phase::Offered && entry.renewal_xid.is_some())
+                || self.reservations.iter().any(|r| {
+                    (r.identity == entry.identity && r.address != entry.address)
+                        || (r.address == entry.address && r.identity != entry.identity)
+                })
+            {
+                return Err(SessionError::InvalidCheckpoint);
+            }
+        }
+        self.entries = saved
+            .entries
+            .into_iter()
+            .filter(|e| e.expires > now)
+            .collect();
+        self.last_now = Some(now);
+        Ok(self)
+    }
+
+    #[cfg(any(unix, test))]
     pub(crate) fn is_pristine(&self) -> bool {
         self.last_now.is_none() && self.entries.is_empty()
     }
@@ -517,6 +630,52 @@ mod handoff_tests {
         }])
         .expect("reservation")
     }
+    #[test]
+    fn checkpoint_preserves_expiry_reservations_and_rejects_mismatch() {
+        let mut original = sessions();
+        original
+            .entries
+            .push(entry(vec![0, 2, 0, 0, 0, 0, 1], 2, 60, Phase::Committed));
+        let data = original.checkpoint("boot-a", 10).expect("checkpoint");
+        assert!(sessions().restore_checkpoint(&data, "boot-b", 11).is_err());
+        assert!(sessions().restore_checkpoint(&data, "boot-a", 9).is_err());
+        let mut changed = sessions();
+        changed.settings.lease_seconds = 61;
+        assert!(changed.restore_checkpoint(&data, "boot-a", 11).is_err());
+        let recovered = sessions()
+            .restore_checkpoint(&data, "boot-a", 11)
+            .expect("recover");
+        assert_eq!(recovered.entries.len(), 1);
+        assert_eq!(recovered.entries[0].expires, 60);
+        assert_eq!(
+            recovered
+                .candidate(&[0, 2, 0, 0, 0, 0, 9], 11)
+                .expect("allocation"),
+            Some(ip(3))
+        );
+        let expired = sessions()
+            .restore_checkpoint(&data, "boot-a", 60)
+            .expect("expired");
+        assert!(expired.entries.is_empty());
+        assert_eq!(
+            expired
+                .candidate(&[0, 2, 0, 0, 0, 0, 9], 60)
+                .expect("allocation"),
+            Some(ip(3))
+        );
+    }
+
+    #[test]
+    fn checkpoint_rejects_conflicting_and_duplicate_entries() {
+        let mut s = sessions();
+        s.entries
+            .push(entry(vec![0, 2, 0, 0, 0, 0, 1], 2, 60, Phase::Committed));
+        s.entries
+            .push(entry(vec![0, 2, 0, 0, 0, 0, 9], 2, 60, Phase::Committed));
+        let data = s.checkpoint("boot-a", 10).expect("encode");
+        assert!(sessions().restore_checkpoint(&data, "boot-a", 11).is_err());
+    }
+
     fn entry(id: Vec<u8>, address: u8, expires: u64, phase: Phase) -> Entry {
         Entry {
             identity: id,

@@ -66,6 +66,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -678,6 +687,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 name = "torii"
 version = "0.1.0"
 dependencies = [
+ "prost",
  "torii-apps",
  "torii-config",
  "torii-dhcp",
@@ -710,8 +720,11 @@ dependencies = [
 name = "torii-dhcp"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "nix",
  "pnet_datalink",
+ "serde",
+ "serde_json",
  "torii-config",
 ]
 

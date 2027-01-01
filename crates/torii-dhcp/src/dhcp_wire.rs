@@ -182,7 +182,7 @@ pub const MAX_DNS_RESOLVERS: usize = 63;
 /// Validated LAN parameters explicitly selected by the caller.
 ///
 /// This does not choose DNS fallback or imply that a resolver is reachable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NetworkOptions {
     router: Ipv4Addr,
     prefix: u8,

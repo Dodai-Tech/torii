@@ -15,3 +15,5 @@ The optional single-use in-process session handoff retains active leases without
 An optional Unix-only `fenced_sessions` library experiment writes and synchronizes a bounded dirty marker before returning replies; restart always quarantines. The foreground LAN service can opt into a fresh fenced pool; it does not persist or restore leases, and every restart is refused. See `docs/dhcp.md` for prerequisites and limits.
 
 The offline `wan_reconcile` seam validates typed scoped address, route and DNS intent and drives an injected executor; it does not apply or persist network configuration. See the WAN DHCP notes for producer liveness, ownership and failure limits.
+
+The Linux-only `same_boot_store` is an opt-in library experiment for bounded synchronized snapshots and conservative same-boot recovery; it is not wired to the LAN service. See `docs/dhcp.md` for lock, clock, crash and filesystem assumptions.

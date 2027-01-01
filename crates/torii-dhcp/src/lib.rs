@@ -11,6 +11,9 @@ pub mod dhcp_wire;
 pub mod fenced_sessions;
 #[cfg(target_os = "linux")]
 pub mod linux_transport;
+#[cfg(target_os = "linux")]
+/// Same-boot, fail-closed lease snapshots for explicit local ownership.
+pub mod same_boot_store;
 
 pub mod wan_dhcp;
 #[cfg(target_os = "linux")]
