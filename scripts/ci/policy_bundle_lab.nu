@@ -72,7 +72,7 @@ def send-marker [dir: string, name: string] {
     mv $tmp ($dir | path join $name)
 }
 
-def run-lab [bundle: string, fixture: string, coordinator: string] {
+def run-lab [bundle: string, fixture: string, coordinator: string, evidence: string] {
     let id = (random uuid | str substring 0..7 | str replace --all '-' '')
     let n = {gateway: $"bp($id)g", allowed: $"bp($id)a", other: $"bp($id)o", wan: $"bp($id)w", c1: $"bp($id)1", c2: $"bp($id)2", c3: $"bp($id)3"}
     let dir = (checked [mktemp -d /tmp/torii-bundle.XXXXXXXX] | str trim)
@@ -237,6 +237,14 @@ def run-lab [bundle: string, fixture: string, coordinator: string] {
             cp ($dir | path join $"saved-($name)") ($dir | path join $"candidate-expected-($name)")
             cp ($dir | path join $"baseline-($name)") ($dir | path join $"saved-($name)")
         }
+        # Persist only previously verified real table listings before this
+        # coordinator attempt. The parent owns the fresh namespace, and all
+        # prior nft invocations ran synchronously and were reaped by `complete`.
+        checked [$evidence create $dir] | ignore
+        snapshot $n.gateway $dir observed
+        same-snapshots $dir baseline observed
+        checked [$evidence baseline $dir] | ignore
+        print 'bundle_attempt_baseline_classified=passed'
         let coord = ($dir | path join coordinator)
         mkdir $coord
         $jobs = ($jobs | append (job spawn { ^$coordinator $coord out+err> ($coord | path join log) }))
@@ -250,6 +258,10 @@ def run-lab [bundle: string, fixture: string, coordinator: string] {
         snapshot $n.gateway $dir observed
         same-snapshots $dir candidate-expected observed
         require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'coordinator candidate changed unrelated table'
+        # `applied` has completed and been reaped. The observer separately
+        # checks unknown-quiescence quarantine and exact candidate classification.
+        checked [$evidence candidate $dir] | ignore
+        print 'bundle_attempt_candidate_classified=passed'
         send-marker $coord candidate-ack
         wait-marker $coord candidate-ready
         tcp-probe $n.allowed $fixture tcp-lan false
@@ -268,6 +280,8 @@ def run-lab [bundle: string, fixture: string, coordinator: string] {
         snapshot $n.gateway $dir observed
         same-snapshots $dir baseline observed
         require ((checked [ip netns exec $n.gateway nft list table ip unrelated]) == $unrelated) 'coordinator restore changed unrelated table'
+        checked [$evidence baseline $dir] | ignore
+        print 'bundle_attempt_restored_classified=passed'
         tcp-probe $n.allowed $fixture tcp-lan true
         tcp-probe $n.other $fixture tcp-lan false
         ping-probe $n.allowed 198.18.0.2 '-4' true
@@ -365,12 +379,13 @@ def main [--inside] {
     let bundle = ($root | path join target debug examples policy_bundle_lab)
     let fixture = ($root | path join target debug examples input_namespace_lab)
     let coordinator = ($root | path join target debug examples bundle_coordinator_lab)
+    let evidence = ($root | path join target debug examples bundle_attempt_lab)
     if $inside {
         require ((^id -u | str trim) == '0') 'requires root inside disposable VM'
-        run-lab $bundle $fixture $coordinator
+        run-lab $bundle $fixture $coordinator $evidence
     } else {
         ^cargo build --locked -p torii-linux --example policy_bundle_lab --example input_namespace_lab
-        ^cargo build --locked -p torii --example bundle_coordinator_lab
+        ^cargo build --locked -p torii --example bundle_coordinator_lab --example bundle_attempt_lab
         ^sudo -n apt-get update -qq
         ^sudo -n apt-get install -y -qq nftables iproute2 iputils-ping procps
         ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside
