@@ -100,6 +100,19 @@ impl LinuxTransport {
     /// Returns socket/metadata errors, an interface replacement error, and
     /// non-packet session errors. This call blocks waiting for one datagram.
     pub fn receive_once(&mut self, now: u64) -> io::Result<Outcome> {
+        self.receive_with_flags(now, MsgFlags::empty())
+    }
+
+    /// Process at most one datagram without blocking on the socket.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::WouldBlock`] if no datagram is available;
+    /// otherwise has the same error and state semantics as [`Self::receive_once`].
+    pub fn try_receive_once(&mut self, now: u64) -> io::Result<Outcome> {
+        self.receive_with_flags(now, MsgFlags::MSG_DONTWAIT)
+    }
+
+    fn receive_with_flags(&mut self, now: u64, flags: MsgFlags) -> io::Result<Outcome> {
         if if_nametoindex(self.interface.as_str()).map_err(io::Error::other)? != self.index {
             return Err(io::Error::other("LAN interface index changed"));
         }
@@ -110,9 +123,9 @@ impl LinuxTransport {
             self.socket.as_raw_fd(),
             &mut iov,
             Some(&mut ancillary),
-            MsgFlags::empty(),
+            flags,
         )
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::from)?;
         let mut info = None;
         for cmsg in msg.cmsgs().map_err(io::Error::other)? {
             if let ControlMessageOwned::Ipv4PacketInfo(packet) = cmsg
@@ -159,7 +172,7 @@ impl LinuxTransport {
             self.socket.as_raw_fd(),
             &[IoSlice::new(&reply.packet)],
             &[ControlMessage::Ipv4PacketInfo(&pktinfo)],
-            MsgFlags::empty(),
+            flags,
             Some(&SockaddrIn::from(reply.destination)),
         )
         .map_err(io::Error::other)?;
