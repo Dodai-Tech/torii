@@ -57,30 +57,12 @@ pub struct Inspection {
 /// identity, malformed or oversized responses, unknown instance type, and I/O.
 /// The result is informational only: effective isolation remains unsupported.
 pub fn inspect(endpoint: &LocalEndpoint, expected_uid: u32, name: &str) -> io::Result<Inspection> {
-    if name.is_empty()
-        || name.len() > 63
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || !name
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        || !name
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
-    {
+    if !valid_instance_name(name) {
         return Err(invalid("invalid instance name"));
     }
     let deadline = Instant::now() + DEADLINE;
     let api: Envelope<Api> = request(endpoint, expected_uid, "/1.0", deadline)?;
-    if api.metadata.api_version != "1.0"
-        || api.metadata.auth != "trusted"
-        || api.metadata.environment.server != "incus"
-    {
-        return Err(invalid("unsupported Incus server identity"));
-    }
+    verify_api(&api.metadata)?;
     let item: Envelope<Instance> = request(
         endpoint,
         expected_uid,
@@ -101,6 +83,145 @@ pub fn inspect(endpoint: &LocalEndpoint, expected_uid: u32, name: &str) -> io::R
         expanded_config: item.metadata.expanded_config,
         expanded_devices: item.metadata.expanded_devices,
     })
+}
+
+fn valid_instance_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name.len() > 63
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || !name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !name
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric))
+}
+
+/// The reported state of one specific Incus operation, at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationState {
+    /// A recognized nonterminal Incus operation status.
+    InProgress,
+    /// The operation reported success; this is not app health or quiescence.
+    Succeeded,
+    /// The operation reported failure.
+    Failed,
+    /// The operation reported cancellation.
+    Cancelled,
+    /// A status outside the explicitly recognized v6.0.0 operation statuses.
+    Unknown,
+}
+
+/// Requirements which this point-in-time observation cannot satisfy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleBlocker {
+    /// The observation cannot fence concurrent or previously submitted operations.
+    QuiescenceNotEstablished,
+    /// The state-change endpoint has no verified atomic revision precondition.
+    AtomicStatePreconditionNotEstablished,
+    /// This read does not assess the effective isolation of the target instance.
+    EffectiveIsolationNotEstablished,
+}
+
+/// Informational operation result; it can never authorize a lifecycle transition.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OperationObservation {
+    /// Reported operation status, not proof of a stable instance state.
+    pub state: OperationState,
+    /// Unconditionally unresolved requirements for lifecycle operations.
+    pub blockers: [LifecycleBlocker; 3],
+}
+
+/// Inspect a known operation UUID using two fixed GET requests over a trusted socket.
+///
+/// Only canonical lowercase UUIDs and a literal unqualified instance resource path
+/// are accepted; the resource path does not establish project identity. A matching
+/// reported resource does not authenticate the daemon, establish project or
+/// cluster-wide quiescence, or authorize a write. The operation
+/// may disappear, be stale, have unknown status, or race with another actor.
+/// Endpoint and ancestor trust requirements are identical to [`inspect`].
+///
+/// # Errors
+/// Returns an error for invalid identifiers, transport or response failures,
+/// unsupported server identity, or a missing/mismatched instance resource.
+pub fn inspect_operation(
+    endpoint: &LocalEndpoint,
+    expected_uid: u32,
+    instance: &str,
+    id: &str,
+) -> io::Result<OperationObservation> {
+    if !valid_instance_name(instance) || !valid_operation_id(id) {
+        return Err(invalid("invalid instance name or operation ID"));
+    }
+    let deadline = Instant::now() + DEADLINE;
+    let api: Envelope<Api> = request(endpoint, expected_uid, "/1.0", deadline)?;
+    verify_api(&api.metadata)?;
+    let operation: Envelope<Operation> = request(
+        endpoint,
+        expected_uid,
+        &format!("/1.0/operations/{id}"),
+        deadline,
+    )?;
+    let expected_resource = format!("/1.0/instances/{instance}");
+    if operation.metadata.id != id
+        || !operation
+            .metadata
+            .resources
+            .instances
+            .iter()
+            .any(|r| r == &expected_resource)
+    {
+        return Err(invalid("operation identity or instance resource mismatch"));
+    }
+    let state = match operation.metadata.status_code {
+        100 | 103..=105 => OperationState::InProgress,
+        200 => OperationState::Succeeded,
+        400 => OperationState::Failed,
+        401 => OperationState::Cancelled,
+        _ => OperationState::Unknown,
+    };
+    Ok(OperationObservation {
+        state,
+        blockers: [
+            LifecycleBlocker::QuiescenceNotEstablished,
+            LifecycleBlocker::AtomicStatePreconditionNotEstablished,
+            LifecycleBlocker::EffectiveIsolationNotEstablished,
+        ],
+    })
+}
+
+fn valid_operation_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+}
+
+fn verify_api(api: &Api) -> io::Result<()> {
+    if api.api_version != "1.0" || api.auth != "trusted" || api.environment.server != "incus" {
+        return Err(invalid("unsupported Incus server identity"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Operation {
+    id: String,
+    status_code: u16,
+    resources: OperationResources,
+}
+
+#[derive(Deserialize)]
+struct OperationResources {
+    instances: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -468,6 +589,74 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn known_operation_observation_is_read_only_and_always_blocked() {
+        let id = "6916c8a6-9b7d-4abd-90b3-aedfec7ec7da";
+        for (code, expected) in [
+            (103, OperationState::InProgress),
+            (200, OperationState::Succeeded),
+            (400, OperationState::Failed),
+            (401, OperationState::Cancelled),
+            (299, OperationState::Unknown),
+        ] {
+            let response = format!(
+                r#"{{"type":"sync","status_code":200,"metadata":{{"id":"{id}","status_code":{code},"resources":{{"instances":["/1.0/instances/app-1"]}},"metadata":{{"secret":"ignored"}}}}}}"#
+            );
+            let (endpoint, uid, dir, server) = fixture(vec![reply(API), reply(&response)]);
+            let observed = inspect_operation(&endpoint, uid, "app-1", id).unwrap();
+            assert_eq!(observed.state, expected);
+            assert_eq!(
+                observed.blockers,
+                [
+                    LifecycleBlocker::QuiescenceNotEstablished,
+                    LifecycleBlocker::AtomicStatePreconditionNotEstablished,
+                    LifecycleBlocker::EffectiveIsolationNotEstablished
+                ]
+            );
+            let requests = server.join().unwrap();
+            assert_eq!(
+                requests,
+                [
+                    "GET /1.0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    &format!(
+                        "GET /1.0/operations/{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                    )
+                ]
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn operation_rejects_mismatched_target_id_and_incomplete_data() {
+        let id = "6916c8a6-9b7d-4abd-90b3-aedfec7ec7da";
+        for metadata in [
+            format!(r#"{{"id":"{id}","status_code":200,"resources":{{"instances":["/1.0/instances/other"]}}}}"#),
+            r#"{"id":"other","status_code":200,"resources":{"instances":["/1.0/instances/app-1"]}}"#.to_owned(),
+            format!(r#"{{"id":"{id}","status_code":200,"resources":{{}}}}"#),
+            format!(r#"{{"id":"{id}","resources":{{"instances":["/1.0/instances/app-1"]}}}}"#),
+        ] {
+            let response = format!(r#"{{"type":"sync","status_code":200,"metadata":{metadata}}}"#);
+            let (endpoint, uid, dir, server) = fixture(vec![reply(API), reply(&response)]);
+            assert!(inspect_operation(&endpoint, uid, "app-1", id).is_err());
+            assert_eq!(server.join().unwrap().len(), 2);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let nonexistent = LocalEndpoint::new("/torii-nonexistent/incus.sock").unwrap();
+        for (instance, operation) in [
+            ("app-1", "../../anything"),
+            ("app-1", "6916C8A6-9b7d-4abd-90b3-aedfec7ec7da"),
+            ("../other", id),
+        ] {
+            assert_eq!(
+                inspect_operation(&nonexistent, 0, instance, operation)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
     fn chunked(body: &str) -> String {
         let split = body.len() / 2;
         let (first, second) = body.split_at(split);
