@@ -177,6 +177,16 @@ fn preflight_never_greenlights_and_invalid_config_produces_no_report() {
     assert!(report.contains("interface ownership"));
     assert!(report.contains("service supervision"));
     assert!(report.contains("staging path"));
+    for requirement in [
+        "ownership",
+        "routing",
+        "DNS",
+        "supervision",
+        "clock",
+        "bootstrap",
+    ] {
+        assert!(report.contains(&format!("BLOCKER WAN {requirement}:")));
+    }
     let output = bin()
         .args([
             "preflight",

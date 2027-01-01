@@ -5,6 +5,7 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 mod preflight;
+mod wan_preflight;
 
 const HELP: &str = "torii — gateway configuration tools\n\nUsage: torii <validate|plan|firewall-preview> <config.toml>\n       torii interfaces\n       torii preflight <config.toml> </absolute/stage-dir> </absolute/state-dir>\n       torii status-publish <config.toml> <gateway-id> </absolute/snapshot.pb>\n       torii --help | --version\n\nOnly status-publish writes a local snapshot; no command changes networking.";
 

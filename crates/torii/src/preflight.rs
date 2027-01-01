@@ -17,11 +17,10 @@ pub(crate) fn report(
     let mut out = String::from(
         "Headless preflight — NOT READY for production\nRead-only checks; nothing was started or applied.\n",
     );
+    crate::wan_preflight::append(&mut out, inventory, config.wan_interface());
     if let Some(interfaces) = inventory {
-        for (role, name) in [
-            ("WAN", config.wan_interface()),
-            ("LAN", config.lan_interface()),
-        ] {
+        {
+            let (role, name) = ("LAN", config.lan_interface());
             match interfaces.iter().find(|interface| interface.name == name) {
                 Some(interface) if interface.index.is_some_and(|index| index > 0) => {
                     let _ = writeln!(
@@ -43,7 +42,7 @@ pub(crate) fn report(
             }
         }
     } else {
-        out.push_str("BLOCKER interface inventory unavailable; WAN and LAN presence unknown\n");
+        out.push_str("BLOCKER interface inventory unavailable; LAN presence unknown\n");
     }
     if config.lan_dhcp().is_none() {
         out.push_str(
