@@ -8,11 +8,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
+use std::time::Duration;
 
 use prost::Message;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
-use torii_controller::{StatusEndpoint, service::StatusService};
+use torii_controller::{StatusEndpoint, service::StatusService, snapshot::FileSnapshot};
 use torii_protocol::v1::GatewayStatus;
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +25,7 @@ struct Config {
     server_key_pkcs8_der: PathBuf,
     client_ca_der: Vec<PathBuf>,
     snapshot_protobuf: PathBuf,
+    snapshot_max_age_secs: Option<u64>,
 }
 
 fn bounded_read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
@@ -77,9 +79,25 @@ fn run() -> io::Result<()> {
         .iter()
         .map(|p| bounded_read(p, 65_536).map(CertificateDer::from))
         .collect::<io::Result<Vec<_>>>()?;
-    let status = GatewayStatus::decode(bounded_read(&config.snapshot_protobuf, 65_536)?.as_slice())
-        .map_err(io::Error::other)?;
-    let endpoint = StatusEndpoint::new(vec![cert], key, roots, &status)?;
+    let (status, source) = if let Some(max_age) = config.snapshot_max_age_secs {
+        (
+            GatewayStatus::default(),
+            Some(FileSnapshot::new(
+                config.snapshot_protobuf,
+                Duration::from_secs(max_age),
+            )?),
+        )
+    } else {
+        (
+            GatewayStatus::decode(bounded_read(&config.snapshot_protobuf, 65_536)?.as_slice())
+                .map_err(io::Error::other)?,
+            None,
+        )
+    };
+    let mut endpoint = StatusEndpoint::new(vec![cert], key, roots, &status)?;
+    if let Some(source) = source {
+        endpoint = endpoint.with_file_snapshot(source);
+    }
     let service = StatusService::bind(config.listen, config.max_workers, endpoint)?;
     println!(
         "listening on {} (press Enter or close stdin to stop)",
@@ -110,6 +128,10 @@ mod tests {
     fn config_requires_all_fields_and_rejects_unknown_fields() {
         let valid = "listen='127.0.0.1:1234'\nmax_workers=2\nserver_cert_der='/cert'\nserver_key_pkcs8_der='/key'\nclient_ca_der=['/ca']\nsnapshot_protobuf='/status'\n";
         assert!(toml::from_str::<Config>(valid).is_ok());
+        let dynamic: Config =
+            toml::from_str(&format!("{valid}snapshot_max_age_secs=30\n")).expect("dynamic config");
+        assert_eq!(dynamic.snapshot_max_age_secs, Some(30));
+        assert!(toml::from_str::<Config>(&format!("{valid}snapshot_max_age_secs=-1\n")).is_err());
         assert!(toml::from_str::<Config>(&format!("{valid}typo=true\n")).is_err());
         assert!(toml::from_str::<Config>("listen='127.0.0.1:1234'").is_err());
     }

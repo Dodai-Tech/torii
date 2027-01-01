@@ -428,3 +428,90 @@ fn configured_binary_runs_localhost_mtls_and_stops_on_stdin() {
         .expect("stop");
     assert!(child.wait().expect("wait").success());
 }
+
+#[test]
+fn file_snapshot_refresh_is_per_request_and_never_serves_stale_content() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use torii_controller::{service::StatusService, snapshot::FileSnapshot};
+
+    let dir = std::env::temp_dir().join(format!("torii-status-refresh-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("isolated directory");
+    let path = dir.join("status.pb");
+    let replacement = dir.join("replacement.pb");
+    let (endpoint, client) = pair(true, true);
+    let source = FileSnapshot::new(path.clone(), Duration::from_secs(60)).expect("file source");
+    let service = StatusService::bind(
+        "127.0.0.1:0".parse().expect("address"),
+        2,
+        endpoint.with_file_snapshot(source),
+    )
+    .expect("bind");
+    let addr = service.local_addr().expect("local address");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let server = thread::spawn(move || service.run(&flag));
+    let fetch = || {
+        let socket = TcpStream::connect(addr).expect("connect");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .expect("timeout");
+        let conn = ClientConnection::new(
+            Arc::new(client.clone()),
+            ServerName::try_from("localhost").expect("name"),
+        )
+        .expect("client");
+        let mut tls = StreamOwned::new(conn, socket);
+        tls.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("request");
+        let mut bytes = Vec::new();
+        tls.read_to_end(&mut bytes).expect("response");
+        bytes
+    };
+    assert!(fetch().starts_with(b"HTTP/1.1 503"));
+    let observed = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    )
+    .expect("timestamp");
+    for id in ["first", "second"] {
+        let status = GatewayStatus {
+            gateway_id: id.into(),
+            observed_at_unix_ms: Some(observed),
+            ..Default::default()
+        };
+        std::fs::write(&replacement, status.encode_to_vec()).expect("write");
+        std::fs::rename(&replacement, &path).expect("atomic replacement");
+        let response = fetch();
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        let end = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header end")
+            + 4;
+        let headers = std::str::from_utf8(&response[..end]).expect("headers");
+        let length: usize = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .expect("length")
+            .parse()
+            .expect("integer");
+        assert_eq!(response.len() - end, length);
+        assert_eq!(
+            GatewayStatus::decode(&response[end..])
+                .expect("protobuf")
+                .gateway_id,
+            id
+        );
+    }
+    std::fs::write(&replacement, [0xff]).expect("write invalid");
+    std::fs::rename(&replacement, &path).expect("replace invalid");
+    let response = fetch();
+    assert!(response.starts_with(b"HTTP/1.1 503"));
+    assert!(!response.windows(6).any(|w| w == b"second"));
+    shutdown.store(true, Ordering::Release);
+    server.join().expect("thread").expect("shutdown");
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}

@@ -24,8 +24,8 @@ that stalls, sends invalid framing or fails mTLS gets no status. This is not a
 full-featured HTTP server. The endpoint alone does not limit concurrent callers or the listener's backlog. The optional loopback service below supplies bounded admission.
 The operator is responsible for certificate lifetimes and secure configuration.
 
-The status snapshot is supplied by the caller at construction and never updates
-itself. There is no storage, freshness or heartbeat calculation, gateway ingestion
+By default, the status snapshot is supplied at construction and never updates. An
+opt-in local file source is described below. There is no gateway heartbeat, gateway ingestion
 or transport to gateways. Unknown Protobuf values must still be handled as
 unknown, and untrusted status data requires bounds and identity validation at its
 point of receipt. TLS authentication does not certify the contents of a status
@@ -46,8 +46,8 @@ x86-64 and ARM64 were cross-compiled from macOS, not run there.
 
 `torii-status` is a foreground experimental executable. It only binds a literal
 loopback IPv4 or IPv6 address, requires an explicit TOML file, and never starts
-on its own. It exposes the same static snapshot to every mTLS client trusted by
-the supplied CA; it does not refresh status, provision identities, authorize
+on its own. It exposes the current configured snapshot to every mTLS client trusted by
+the supplied CA; by default it does not refresh status, provision identities, authorize
 individual clients, or offer any configuration writes. Example (replace paths;
 all paths, including the config filename, must be absolute):
 
@@ -64,12 +64,40 @@ Start explicitly using `cargo run --locked -p torii-controller --bin torii-statu
 -- /absolute/path/status.toml`. The server certificate is one DER leaf with no
 extra intermediates; its PKCS#8 private key is DER. The 1–16 client trust anchors
 are each DER certificates. The snapshot is a prost-encoded `GatewayStatus`.
-Files are read once before binding; configuration is limited to 16 KiB, and each
+By default files are read once before binding; configuration is limited to 16 KiB, and each
 certificate, private key and snapshot to 64 KiB. Unknown TOML fields are errors.
 The operator must protect key files, verify the CA, and select a suitable snapshot;
-file ownership and permissions are not validated. Changing files has no effect
+file ownership and permissions are not validated. In static mode, changing files has no effect
 until restart. A port of zero requests an OS-assigned port, which is printed on
 startup.
+
+### Opt-in dynamic snapshot
+
+Add `snapshot_max_age_secs = 30` (an integer from 1 to 86400) to enable
+file refresh. Each authenticated `GET /v1/status` opens `snapshot_protobuf` once,
+reads at most 65537 bytes, decodes a bounded `GatewayStatus`, and serves one
+consistent encoded frame. The producer must write a complete regular file in
+the same local trusted directory and atomically rename it over the configured
+path; never update it in place. The service does not write or watch the file.
+Changing keys and other configuration still requires restart.
+
+The snapshot must include `observed_at_unix_ms`, not in the future and no older
+than the configured age according to the host wall clock. Missing files, unreadable
+or non-regular files, oversized or malformed Protobuf, missing, stale or future
+observation times and detected concurrent file changes return HTTP 503 with an
+empty body; no last-known snapshot is served. If a valid file later appears,
+the next request can succeed. Protobuf validity and timestamp freshness do not
+authenticate the producer, prove the data is truthful or establish gateway
+reachability. Clock changes affect freshness. Unknown protobuf fields may be lost
+when decoding/re-encoding.
+
+The operator must secure the file and every ancestor against untrusted modification,
+use a local filesystem with expected atomic-rename semantics, and ensure the
+producer follows the replacement protocol. The regular-file checks are not a
+race-free security boundary against a malicious writer. File operations can block:
+the five-second deadline is for **socket I/O only**, so inaccessible or stalled
+filesystems may occupy a worker or delay shutdown. Do not use FIFOs, devices,
+network filesystems, or paths writable by an untrusted process.
 
 The configured worker limit is 1–32. At capacity, accepted connections are closed
 without a response; the kernel listen backlog is OS-controlled. The existing
@@ -88,4 +116,4 @@ runs all controller targets' tests on GitHub-hosted Ubuntu using locked Rust 1.9
 and cross-builds the opt-in binary for x86-64 and ARM64 Linux musl. This workflow
 passed in [hosted run 53065805448](https://github.com/Dodai-Tech/torii/actions/runs/53065805448). The Ubuntu localhost suite ran; musl cross-builds are not runtime or hardware verification and
 it does not change the release binary set. Tests do not verify WAN use, independent
-clients, production secrets, service-manager integration, or a changing status source.
+clients, production secrets, service-manager integration, or a deployed dynamic status producer. Local tests cover file replacement, failures, freshness and mTLS framing.

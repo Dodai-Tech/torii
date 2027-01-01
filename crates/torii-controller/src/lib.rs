@@ -19,14 +19,20 @@ const MAX_HEADERS: usize = 32;
 const MAX_STATUS: usize = 65_536;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Immutable snapshot and mandatory mutual-TLS configuration.
+/// Snapshot source and mandatory mutual-TLS configuration.
 ///
 /// Every certificate trusted by `client_roots` can read the entire snapshot;
 /// no fine-grained client authorization or certificate revocation is provided.
 #[derive(Debug)]
 pub struct StatusEndpoint {
     tls: Arc<ServerConfig>,
-    body: Vec<u8>,
+    source: SnapshotSource,
+}
+
+#[derive(Debug)]
+enum SnapshotSource {
+    Static(Vec<u8>),
+    File(snapshot::FileSnapshot),
 }
 
 impl StatusEndpoint {
@@ -66,8 +72,16 @@ impl StatusEndpoint {
             .map_err(invalid_input)?;
         Ok(Self {
             tls: Arc::new(tls),
-            body: status.encode_to_vec(),
+            source: SnapshotSource::Static(status.encode_to_vec()),
         })
+    }
+
+    /// Replace the static snapshot with an opt-in, per-request local file source.
+    /// File errors and stale observations return HTTP 503, never the old snapshot.
+    #[must_use]
+    pub fn with_file_snapshot(mut self, source: snapshot::FileSnapshot) -> Self {
+        self.source = SnapshotSource::File(source);
+        self
     }
 
     /// Serve one already-accepted TCP connection. This method blocks for at most
@@ -124,10 +138,20 @@ impl StatusEndpoint {
                         "unsupported request framing",
                     ));
                 }
-                let (code, body, content_type) = match (request.method, request.path) {
-                    (Some("GET"), Some("/v1/status")) => {
-                        ("200 OK", self.body.as_slice(), "application/protobuf")
+                let snapshot = match (&self.source, request.method, request.path) {
+                    (SnapshotSource::Static(body), Some("GET"), Some("/v1/status")) => {
+                        Some(Ok(body.clone()))
                     }
+                    (SnapshotSource::File(source), Some("GET"), Some("/v1/status")) => {
+                        Some(source.read())
+                    }
+                    _ => None,
+                };
+                let (code, body, content_type) = match (request.method, request.path) {
+                    (Some("GET"), Some("/v1/status")) => match snapshot.as_ref() {
+                        Some(Ok(body)) => ("200 OK", body.as_slice(), "application/protobuf"),
+                        _ => ("503 Service Unavailable", &[][..], "text/plain"),
+                    },
                     (Some("GET"), _) => ("404 Not Found", &[][..], "text/plain"),
                     _ => ("405 Method Not Allowed", &[][..], "text/plain"),
                 };
@@ -195,3 +219,6 @@ impl Write for DeadlineStream {
 
 /// Opt-in loopback listener with bounded connection admission.
 pub mod service;
+
+/// Opt-in file-backed snapshot source.
+pub mod snapshot;
