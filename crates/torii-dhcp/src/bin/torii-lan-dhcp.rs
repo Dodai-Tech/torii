@@ -1,5 +1,66 @@
 //! Explicit, experimental LAN DHCP foreground process. No service is installed.
 
+// Fixed guidance is deliberately independent of the filesystem, configuration and
+// checkpoint contents. The codes are for human/operator diagnostics, not control.
+const CHECKPOINT_GUIDANCE: &str = "\
+LAN_CHECKPOINT_WRITER_BUSY: A cooperating writer holds the lock; establish quiescence.\n\
+LAN_CHECKPOINT_AMBIGUOUS: Pending or temporary state requires quarantine.\n\
+LAN_CHECKPOINT_MALFORMED: Checkpoint is malformed or corrupt; keep the pool quarantined.\n\
+LAN_CHECKPOINT_DIFFERENT_BOOT: Cross-boot restoration is not supported; keep the pool quarantined.\n\
+LAN_CHECKPOINT_CONFIG_MISMATCH: Check the intended configuration without changing checkpoint state.\n\
+LAN_CHECKPOINT_CLOCK_REGRESSION: Clock evidence is inconsistent; keep the pool quarantined.\n\
+LAN_CHECKPOINT_UNCLASSIFIED: The failure is not classified; keep the pool quarantined.\n\
+Guidance is not authorization to reset, replace, repair or reopen state. Preserve the trusted directory and lock inode; do not assume leases have expired.\n";
+
+fn guidance_requested() -> bool {
+    std::env::args_os().skip(1).eq(["--checkpoint-guidance"])
+}
+
+#[cfg(target_os = "linux")]
+fn checkpoint_error(error: std::io::Error) -> std::io::Error {
+    use torii_dhcp::same_boot_store::ReopenError;
+    let Some(reason) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ReopenError>())
+    else {
+        return error;
+    };
+    let (code, message) = match reason {
+        ReopenError::WriterBusy => (
+            "LAN_CHECKPOINT_WRITER_BUSY",
+            "same-boot checkpoint writer lock is busy",
+        ),
+        ReopenError::AmbiguousCheckpoint => (
+            "LAN_CHECKPOINT_AMBIGUOUS",
+            "same-boot checkpoint contains pending or temporary state",
+        ),
+        ReopenError::MalformedCheckpoint => (
+            "LAN_CHECKPOINT_MALFORMED",
+            "same-boot checkpoint is malformed or corrupt",
+        ),
+        ReopenError::DifferentBoot => (
+            "LAN_CHECKPOINT_DIFFERENT_BOOT",
+            "same-boot checkpoint belongs to a different boot",
+        ),
+        ReopenError::ConfigurationMismatch => (
+            "LAN_CHECKPOINT_CONFIG_MISMATCH",
+            "same-boot checkpoint configuration mismatch",
+        ),
+        ReopenError::ClockRegression => (
+            "LAN_CHECKPOINT_CLOCK_REGRESSION",
+            "same-boot checkpoint clock regression",
+        ),
+        _ => (
+            "LAN_CHECKPOINT_UNCLASSIFIED",
+            "same-boot checkpoint failure",
+        ),
+    };
+    std::io::Error::new(
+        error.kind(),
+        format!("{code}: {message}; see --checkpoint-guidance"),
+    )
+}
+
 #[cfg(any(target_os = "linux", test))]
 mod linux {
     #[cfg(target_os = "linux")]
@@ -136,7 +197,14 @@ mod linux {
     pub(super) fn run() -> io::Result<()> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let (path, mode) = parse_args(&args)?;
-        let (config, prepared) = prepare(path, mode)?;
+        let reopen = matches!(mode, Mode::ReopenSameBoot(_));
+        let (config, prepared) = prepare(path, mode).map_err(|error| {
+            if reopen {
+                super::checkpoint_error(error)
+            } else {
+                error
+            }
+        })?;
         let (mut socket, mode_name) = match prepared {
             Prepared::Ephemeral(sessions) => (
                 LinuxTransport::bind(&config, sessions)?,
@@ -316,12 +384,24 @@ mod linux {
             let store = base.join("store");
             assert!(prepare(&path, Mode::ReopenSameBoot(store.clone())).is_err());
             let (_, active) = prepare(&path, Mode::FreshSameBoot(store.clone()))?;
-            assert!(prepare(&path, Mode::ReopenSameBoot(store.clone())).is_err());
+            let busy = prepare(&path, Mode::ReopenSameBoot(store.clone()))
+                .expect_err("writer must remain exclusive");
+            assert!(
+                super::super::checkpoint_error(busy)
+                    .to_string()
+                    .contains("LAN_CHECKPOINT_WRITER_BUSY")
+            );
             drop(active);
             let (_, reopened) = prepare(&path, Mode::ReopenSameBoot(store.clone()))?;
             drop(reopened);
             std::fs::write(store.join("pending"), b"uncertain")?;
-            assert!(prepare(&path, Mode::ReopenSameBoot(store)).is_err());
+            let pending = prepare(&path, Mode::ReopenSameBoot(store))
+                .expect_err("pending must remain quarantined");
+            assert!(
+                super::super::checkpoint_error(pending)
+                    .to_string()
+                    .contains("LAN_CHECKPOINT_AMBIGUOUS")
+            );
             std::fs::remove_dir_all(base)?;
             Ok(())
         }
@@ -340,13 +420,60 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 fn main() -> std::io::Result<()> {
+    if guidance_requested() {
+        print!("{CHECKPOINT_GUIDANCE}");
+        return Ok(());
+    }
     linux::run()
 }
 
 #[cfg(not(target_os = "linux"))]
 fn main() -> std::io::Result<()> {
+    if guidance_requested() {
+        print!("{CHECKPOINT_GUIDANCE}");
+        return Ok(());
+    }
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Linux only",
     ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod checkpoint_diagnostic_tests {
+    use super::{CHECKPOINT_GUIDANCE, checkpoint_error};
+    use std::io;
+    use torii_dhcp::same_boot_store::ReopenError;
+
+    #[test]
+    fn typed_reopen_errors_have_fixed_guidance_codes() {
+        let cases = [
+            (ReopenError::WriterBusy, "LAN_CHECKPOINT_WRITER_BUSY"),
+            (ReopenError::AmbiguousCheckpoint, "LAN_CHECKPOINT_AMBIGUOUS"),
+            (ReopenError::MalformedCheckpoint, "LAN_CHECKPOINT_MALFORMED"),
+            (ReopenError::DifferentBoot, "LAN_CHECKPOINT_DIFFERENT_BOOT"),
+            (
+                ReopenError::ConfigurationMismatch,
+                "LAN_CHECKPOINT_CONFIG_MISMATCH",
+            ),
+            (
+                ReopenError::ClockRegression,
+                "LAN_CHECKPOINT_CLOCK_REGRESSION",
+            ),
+        ];
+        for (reason, code) in cases {
+            let diagnostic = checkpoint_error(io::Error::new(io::ErrorKind::InvalidData, reason));
+            assert_eq!(diagnostic.kind(), io::ErrorKind::InvalidData);
+            let message = diagnostic.to_string();
+            assert!(message.starts_with(code));
+            assert!(CHECKPOINT_GUIDANCE.contains(code));
+            assert!(!message.contains("boot-id-secret"));
+            assert!(!message.contains("lease-identity-secret"));
+        }
+        let unclassified = io::Error::new(io::ErrorKind::NotFound, "not found");
+        assert_eq!(
+            checkpoint_error(unclassified).kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 }
