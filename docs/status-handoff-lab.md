@@ -88,7 +88,7 @@ Passing markers are `status_handoff_lab_identities`,
   removed at the end, but an interrupted job can leave them; the disposable VM is
   the real boundary.
 
-A passing run is evidence about one disposable Linux filesystem and two UIDs. It
+[Hosted run 53198387076](https://github.com/Dodai-Tech/torii/actions/runs/53198387076) passed the identity and permission matrix, reader read-only access, and both negative checks for the current publisher. The result is evidence about one disposable Linux filesystem and the tested identities. It
 does **not** authorize switching the current publisher, adding ACLs, sharing a
 snapshot directory, or declaring the status service deployable. Those remain open
 decisions with their own review.
