@@ -6,9 +6,10 @@ use std::process::ExitCode;
 
 mod dns_preview;
 mod preflight;
+mod status_supervision;
 mod wan_preflight;
 
-const HELP: &str = "torii — gateway configuration tools\n\nUsage: torii <validate|plan|firewall-preview> <config.toml>\n       torii interfaces\n       torii dns-adoption-schema\n       torii dns-adoption-preview <intent.toml> <app-id> <host> <x86_64|aarch64> <network> --approve-dns-adoption\n       torii preflight <config.toml> </absolute/stage-dir> </absolute/state-dir>\n       torii status-publish <config.toml> <gateway-id> </absolute/snapshot.pb>\n       torii --help | --version\n\nOnly status-publish writes a local snapshot; no command changes networking.";
+const HELP: &str = "torii — gateway configuration tools\n\nUsage: torii <validate|plan|firewall-preview> <config.toml>\n       torii interfaces\n       torii dns-adoption-schema\n       torii dns-adoption-preview <intent.toml> <app-id> <host> <x86_64|aarch64> <network> --approve-dns-adoption\n       torii preflight <config.toml> </absolute/stage-dir> </absolute/state-dir>\n       torii status-publish <config.toml> <gateway-id> </absolute/snapshot.pb>\n       torii status-supervision-plan </absolute/torii-status> </absolute/torii> </absolute/status.toml> </absolute/gateway.toml> </absolute/snapshot.pb> <gateway-id> --i-trust-paths\n       torii --help | --version\n\nOnly status-publish writes a local snapshot; no command changes networking.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -73,6 +74,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if let Some(result) = status_supervision::handle(&args) {
+        return result;
     }
     if let [command, config, id, output] = args.as_slice()
         && command == "status-publish"

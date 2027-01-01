@@ -7,6 +7,7 @@ Rust gateway configuration validation, offline firewall preview, and read-only L
 - [Firewall executor](../../docs/lab-firewall.md): writes only in a namespace it creates on a disposable GitHub-hosted Linux VM. Normal CLI commands make no network changes.
 - [DHCPv4](../../docs/dhcp.md): offline lease allocator and bounded wire codec; no listener or lease issuance.
 - [Headless preflight](../../docs/headless-preflight.md): read-only, always-blocking deployment checklist; no production readiness claim.
+- [Status supervision plan](../../docs/status-supervision-plan.md): offline, always-blocking checklist for the status reader and separate one-shot publisher; no service units or host checks.
 - [Development](../../docs/development.md): tests, security tooling, fuzzing, and bounded IPv4 subnet proofs.
 
 - [Gateway snapshots](../../docs/gateway-status.md): `torii status-publish` writes one private, atomic local Protobuf observation; no listener or network configuration is started.
