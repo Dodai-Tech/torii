@@ -8,7 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 use torii_gateway::exclusion::GatewayLock;
 use torii_gateway::recovery::Journal;
@@ -22,6 +22,9 @@ const ATTEMPT: Attempt = Attempt {
     sequence: 7,
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
+// A concurrent child spawn can inherit unrelated flock descriptors until exec,
+// even with CLOEXEC. Keep these tests' lock lifetimes and spawns disjoint.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> io::Result<Self> {
@@ -50,6 +53,7 @@ fn record() -> io::Result<UncertainSubmission> {
 }
 #[test]
 fn reopen_requires_independent_quiescence_and_matching_current_attempt() -> io::Result<()> {
+    let _serial = TEST_LOCK.lock().expect("attempt test lock");
     let dir = TestDir::new()?;
     let stored = AttemptFile::create(&dir.0, record()?)?;
     assert!(AttemptFile::reopen(&dir.0).is_err(), "lock retained");
@@ -96,6 +100,7 @@ fn reopen_requires_independent_quiescence_and_matching_current_attempt() -> io::
 }
 #[test]
 fn missing_partial_pending_and_corrupt_fail_closed() -> io::Result<()> {
+    let _serial = TEST_LOCK.lock().expect("attempt test lock");
     let dir = TestDir::new()?;
     assert!(AttemptFile::reopen(&dir.0).is_err());
     for name in ["attempt.pending", "attempt.tmp"] {
@@ -206,6 +211,7 @@ fn kill_and_reap(child: &mut KillOnDrop) -> io::Result<()> {
 #[test]
 fn acknowledged_record_reopens_after_writer_sigkill_but_still_requires_quiescence() -> io::Result<()>
 {
+    let _serial = TEST_LOCK.lock().expect("attempt test lock");
     let dir = TestDir::new()?;
     let mut child = held_child(&dir, "acknowledged")?;
     let lock = dir.0.join(".torii-gateway.lock");
@@ -249,6 +255,7 @@ fn acknowledged_record_reopens_after_writer_sigkill_but_still_requires_quiescenc
 
 #[test]
 fn sigkill_with_constructed_pending_marker_releases_lock_but_refuses_reopen() -> io::Result<()> {
+    let _serial = TEST_LOCK.lock().expect("attempt test lock");
     let dir = TestDir::new()?;
     let mut child = held_child(&dir, "constructed-pending")?;
     assert_eq!(
