@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::presentation::SnapshotFailure as Failure;
 use prost::Message;
 use torii::status::v1::GatewayStatus;
 
@@ -32,14 +33,6 @@ impl Source {
     pub(crate) fn read(&self, now: SystemTime) -> Result<GatewayStatus, Failure> {
         read_at(&self.path, self.max_age, now)
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
-    Missing,
-    Stale,
-    Invalid,
-    Unavailable,
 }
 
 fn read_at(path: &Path, max_age: Duration, now: SystemTime) -> Result<GatewayStatus, Failure> {

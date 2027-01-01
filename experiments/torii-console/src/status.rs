@@ -3,7 +3,7 @@
 use fusuma::Ui;
 use torii::status::v1::{GatewayStatus, InterfaceState, InventoryAvailability, NetworkInterface};
 
-use crate::Message;
+use crate::presentation::Message;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Example {
@@ -118,8 +118,10 @@ pub(crate) fn view(example: Example) -> Ui<Message> {
 }
 
 /// Render only a point-in-time local file, not live controller state.
-pub(crate) fn local_view(result: &Result<GatewayStatus, crate::snapshot::Failure>) -> Ui<Message> {
-    use crate::snapshot::Failure;
+pub(crate) fn local_view(
+    result: &Result<GatewayStatus, crate::presentation::SnapshotFailure>,
+) -> Ui<Message> {
+    use crate::presentation::SnapshotFailure as Failure;
     let mut content = vec![
         Ui::text("Gateway status — local snapshot"),
         Ui::caption("LOCAL FILE · historical observation, not live."),
@@ -181,7 +183,7 @@ pub(crate) fn local_view(result: &Result<GatewayStatus, crate::snapshot::Failure
 #[cfg(test)]
 mod tests {
     use super::{Example, escaped, interface_state, view};
-    use crate::Message;
+    use crate::presentation::Message;
 
     #[test]
     fn examples_are_explicit_and_never_serve_a_stale_snapshot() {
@@ -208,7 +210,7 @@ mod tests {
 
     #[test]
     fn local_file_view_never_labels_results_live_or_simulated() {
-        use crate::snapshot::Failure;
+        use crate::presentation::SnapshotFailure as Failure;
         let observed = torii::status::v1::GatewayStatus {
             gateway_id: "device\nname".into(),
             observed_at_unix_ms: Some(5),
