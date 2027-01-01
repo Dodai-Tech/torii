@@ -10,5 +10,9 @@ crate = "torii-dhcp"
 bin = "torii-lan-dhcp"
 
 [[binaries]]
+crate = "torii-dhcp"
+bin = "torii-wan-dhcp"
+
+[[binaries]]
 crate = "torii-controller"
 bin = "torii-status"

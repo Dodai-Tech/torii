@@ -15,7 +15,7 @@ def "test headless: manifest tracks workspace binary targets" [] {
         assert equal ($p | length) 1
         assert ($b.bin in ($p.0.targets | where {|t| 'bin' in $t.kind } | get name))
     }
-    assert equal ($m.binaries | get bin) [torii torii-lan-dhcp torii-status]
+    assert equal ($m.binaries | get bin) [torii torii-lan-dhcp torii-wan-dhcp torii-status]
     assert equal (gitea_targets musl) $m.targets
     let github_linux = (release_matrix musl | where {|row| $row.target in $m.targets } | get target)
     assert equal $github_linux $m.targets
@@ -38,12 +38,16 @@ def "test headless: offline stage and failures do not clobber" [] {
         assert not ($out | path exists)
         rm ($src | path join torii-status)
         'status' | save ($src | path join torii-status)
+        assert error { stage $target ($dir | path join source) $out }
+        assert not ($out | path exists)
+        'wan' | save ($src | path join torii-wan-dhcp)
         assert error { stage 'x86_64-pc-windows-msvc' ($dir | path join source) $out }
         let dangling = ($dir | path join dangling)
         ln -s missing $dangling
         assert error { stage $target ($dir | path join source) $dangling }
         stage $target ($dir | path join source) $out
         assert equal (open --raw ($out | path join bin torii-status) | str trim) 'status'
+        assert equal (open --raw ($out | path join bin torii-wan-dhcp) | str trim) 'wan'
         assert equal ((open ($out | path join manifest.toml)).schema) 1
         assert (($out | path join README.md) | path exists)
         assert error { stage $target ($dir | path join source) $out }

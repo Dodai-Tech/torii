@@ -28,8 +28,20 @@ const NIGHTLIES = [[file github gitea];
     ["fuzz.yml" "0 4 * * *" "0 4 * * *"]]
 
 def "test workflows: both hosts have the same workflows" [] {
-    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml" "dhcp-lab.yml" "input-lab.yml" "controller-linux.yml" "wan-dhcp-lab.yml" "vlan-lab.yml" "ipv6-block-lab.yml"])
+    let gh = (workflows ".github" | where $it not-in ["auto-merge.yml" "macos.yml" "kani.yml" "incus-lab.yml" "site-mesh-lab.yml" "dhcp-lab.yml" "input-lab.yml" "controller-linux.yml" "wan-dhcp-lab.yml" "vlan-lab.yml" "ipv6-block-lab.yml" "headless-linux.yml"])
     assert equal $gh (workflows ".gitea" | where $it != "actions-update.yml")
+}
+
+def "test workflows: headless staging is manual and hosted" [] {
+    let wf = open (root | path join .github workflows headless-linux.yml)
+    assert equal ($wf.on | columns) ["workflow_dispatch"]
+    assert equal $wf.permissions.contents "read"
+    assert equal $wf.jobs.staging.runs-on "ubuntu-24.04"
+    assert equal $wf.jobs.staging.strategy.matrix.target ["x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl"]
+    let toolchain = $wf.jobs.staging.steps | where {|s| $s.with?.toolchain? != null } | first
+    assert equal $toolchain.with.toolchain "1.90.0"
+    let commands = $wf.jobs.staging.steps | where {|s| $s.run? != null } | get run
+    assert equal $commands ['nu scripts/ci/headless_linux.nu "${{ matrix.target }}"']
 }
 
 def "test workflows: controller Linux tests are manual and hosted" [] {
