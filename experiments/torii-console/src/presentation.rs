@@ -30,6 +30,10 @@ pub(crate) enum SnapshotFailure {
 pub(crate) enum Message {
     Status,
     Catalog,
+    CatalogPrev,
+    CatalogNext,
+    InterfacesPrev,
+    InterfacesNext,
     Example(status::Example),
 }
 
@@ -44,6 +48,8 @@ enum Page {
 pub(crate) struct State {
     page: Page,
     catalog: CatalogState,
+    catalog_page: usize,
+    interfaces_page: usize,
     example: status::Example,
     local: Option<Result<torii::status::v1::GatewayStatus, SnapshotFailure>>,
 }
@@ -59,6 +65,8 @@ impl State {
         Self {
             page: Page::default(),
             catalog,
+            catalog_page: 0,
+            interfaces_page: 0,
             example: status::Example::default(),
             local,
         }
@@ -78,6 +86,26 @@ impl Program for Console {
         match message {
             Message::Status => state.page = Page::Status,
             Message::Catalog => state.page = Page::Catalog,
+            Message::CatalogPrev => {
+                state.catalog_page = state.catalog_page.saturating_sub(1);
+            }
+            Message::CatalogNext => {
+                state.catalog_page = step_page(
+                    state.catalog_page,
+                    catalog_total(&state.catalog),
+                    APPS_PER_PAGE,
+                );
+            }
+            Message::InterfacesPrev => {
+                state.interfaces_page = state.interfaces_page.saturating_sub(1);
+            }
+            Message::InterfacesNext => {
+                state.interfaces_page = step_page(
+                    state.interfaces_page,
+                    state.local.as_ref().map_or(0, status::interface_count),
+                    INTERFACES_PER_PAGE,
+                );
+            }
             Message::Example(example) => state.example = example,
         }
         Task::none()
@@ -104,9 +132,9 @@ impl Program for Console {
 
 fn page_view(state: &State) -> Ui<Message> {
     match state.page {
-        Page::Catalog => catalog_view(&state.catalog),
+        Page::Catalog => catalog_view(&state.catalog, state.catalog_page),
         Page::Status => match &state.local {
-            Some(result) => status::local_view(result),
+            Some(result) => status::local_view(result, state.interfaces_page),
             None => Ui::column(vec![
                 status::view(state.example),
                 Ui::caption("Choose a simulated example:"),
@@ -173,37 +201,104 @@ pub(crate) fn label_bytes(bytes: &[u8]) -> String {
     escaped_within(bytes, LABEL_BYTES)
 }
 
-/// Rows the catalog page draws before it stops and says how many remain.
-const MAX_APPS: usize = 40;
+/// Apps drawn per page; the rest are reachable with the page buttons.
+const APPS_PER_PAGE: usize = 40;
 /// Ports shown for one app; the rest are counted, not silently dropped.
-const MAX_PORTS: usize = 4;
+const PORTS_PER_APP: usize = 4;
+/// Interface rows per page on the local-snapshot status page.
+pub(crate) const INTERFACES_PER_PAGE: usize = 16;
 
-fn catalog_view(state: &CatalogState) -> Ui<Message> {
+/// The rows one page shows, after clamping a page index to the real range.
+pub(crate) struct Window {
+    pub(crate) page: usize,
+    pub(crate) pages: usize,
+    pub(crate) first: usize,
+    pub(crate) last: usize,
+}
+
+/// Pages needed for `total` rows; an empty list still has one page.
+pub(crate) fn page_count(total: usize, per_page: usize) -> usize {
+    total.div_ceil(per_page.max(1)).max(1)
+}
+
+/// Clamp `page` and return the half-open row range `first..last` it shows.
+pub(crate) fn page_window(total: usize, page: usize, per_page: usize) -> Window {
+    let pages = page_count(total, per_page);
+    let page = page.min(pages - 1);
+    let first = (page * per_page.max(1)).min(total);
+    Window {
+        page,
+        pages,
+        first,
+        last: total.min(first + per_page.max(1)),
+    }
+}
+
+/// Next page index for `total` rows, never past the last page.
+fn step_page(page: usize, total: usize, per_page: usize) -> usize {
+    (page + 1).min(page_count(total, per_page) - 1)
+}
+
+/// Rows the catalog can page through; an error or empty list has none.
+fn catalog_total(state: &CatalogState) -> usize {
+    match state {
+        CatalogState::Ready(apps) => apps.len(),
+        CatalogState::Error(_) => 0,
+    }
+}
+
+/// Previous/next controls, absent at both ends and when everything fits.
+pub(crate) fn page_navigation(
+    window: &Window,
+    previous: Message,
+    next: Message,
+) -> Option<Ui<Message>> {
+    if window.pages <= 1 {
+        return None;
+    }
+    let mut buttons = Vec::new();
+    if window.page > 0 {
+        buttons.push(Ui::button("Previous page", previous));
+    }
+    if window.page + 1 < window.pages {
+        buttons.push(Ui::button("Next page", next));
+    }
+    Some(Ui::row(buttons).gap(8))
+}
+
+fn catalog_view(state: &CatalogState, page: usize) -> Ui<Message> {
     let mut content = Vec::new();
     match state {
         CatalogState::Ready(apps) if apps.is_empty() => {
             content.push(Ui::text("No apps available."))
         }
         CatalogState::Ready(apps) => {
+            let window = page_window(apps.len(), page, APPS_PER_PAGE);
             content.push(Ui::caption(format!("{} apps in catalog", apps.len())));
-            for app in apps.iter().take(MAX_APPS) {
+            content.push(Ui::caption(format!(
+                "Apps {}-{} of {} · page {} of {}",
+                window.first + 1,
+                window.last,
+                apps.len(),
+                window.page + 1,
+                window.pages
+            )));
+            for app in &apps[window.first..window.last] {
                 content.push(Ui::text(label(&app.name)));
                 content.push(Ui::caption(label(&format!("id: {}", app.id))));
-                for port in app.ports.iter().take(MAX_PORTS) {
+                for port in app.ports.iter().take(PORTS_PER_APP) {
                     content.push(Ui::caption(label(&format!("port: {port}"))));
                 }
-                if app.ports.len() > MAX_PORTS {
+                if app.ports.len() > PORTS_PER_APP {
                     content.push(Ui::caption(format!(
                         "+{} more ports for this app",
-                        app.ports.len() - MAX_PORTS
+                        app.ports.len() - PORTS_PER_APP
                     )));
                 }
             }
-            if apps.len() > MAX_APPS {
-                content.push(Ui::caption(format!(
-                    "Showing first {MAX_APPS} of {} apps.",
-                    apps.len()
-                )));
+            if let Some(nav) = page_navigation(&window, Message::CatalogPrev, Message::CatalogNext)
+            {
+                content.push(nav);
             }
         }
         CatalogState::Error(error) => {
@@ -228,14 +323,14 @@ mod tests {
     #[test]
     fn catalog_failure_and_empty_are_visible_in_fusuma_tree() {
         let error = CatalogState::Error("bad catalog".into());
-        let view = catalog_view(&error);
+        let view = catalog_view(&error, 0);
         assert!(
             fusuma::doc::built::<Message, _>(&view)
                 .texts()
                 .iter()
                 .any(|text| text.contains("Catalog unavailable: bad catalog"))
         );
-        let empty = catalog_view(&CatalogState::Ready(Vec::new()));
+        let empty = catalog_view(&CatalogState::Ready(Vec::new()), 0);
         assert!(
             fusuma::doc::built::<Message, _>(&empty)
                 .texts()
@@ -259,17 +354,17 @@ mod tests {
 
     #[test]
     fn long_or_numerous_catalog_entries_are_bounded_and_counted() {
-        use super::{MAX_APPS, MAX_PORTS, catalog_view};
-        let apps = (0..MAX_APPS + 5)
+        use super::{APPS_PER_PAGE, PORTS_PER_APP, catalog_view};
+        let apps = (0..APPS_PER_PAGE + 5)
             .map(|index| AppSummary {
                 name: format!("App {index} {}", "x".repeat(120)),
                 id: format!("id-{index}-{}", "y".repeat(120)),
-                ports: (0..MAX_PORTS + 2)
+                ports: (0..PORTS_PER_APP + 2)
                     .map(|port| format!("{port}/Tcp: {}", "z".repeat(80)))
                     .collect(),
             })
             .collect();
-        let view = catalog_view(&CatalogState::Ready(apps));
+        let view = catalog_view(&CatalogState::Ready(apps), 0);
         let built = fusuma::doc::built::<Message, _>(&view);
         let texts = built.texts();
         assert!(
@@ -278,9 +373,7 @@ mod tests {
         );
         assert!(texts.iter().any(|text| text.ends_with(" ...")));
         assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("Showing first 40 of 45 apps.")),
+            texts.iter().any(|text| text.contains("Apps 1-40 of 45")),
             "{texts:?}"
         );
         assert!(
@@ -291,10 +384,90 @@ mod tests {
         );
     }
 
+    fn many_apps(count: usize) -> CatalogState {
+        CatalogState::Ready(
+            (0..count)
+                .map(|index| AppSummary {
+                    name: format!("app{index}"),
+                    id: format!("id{index}"),
+                    ports: Vec::new(),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn catalog_pages_reach_every_app_instead_of_only_the_first() {
+        use super::{APPS_PER_PAGE, catalog_view};
+        let state = many_apps(APPS_PER_PAGE + 5);
+        let first = catalog_view(&state, 0);
+        let first = fusuma::doc::built::<Message, _>(&first);
+        let first = first.texts();
+        assert!(
+            first.iter().any(|t| t.contains("Apps 1-40 of 45")),
+            "{first:?}"
+        );
+        assert!(first.iter().any(|t| t.contains("app39")));
+        assert!(!first.iter().any(|t| t.contains("app40")));
+        let last = catalog_view(&state, 1);
+        let last = fusuma::doc::built::<Message, _>(&last);
+        let last = last.texts();
+        assert!(
+            last.iter().any(|t| t.contains("Apps 41-45 of 45")),
+            "{last:?}"
+        );
+        assert!(last.iter().any(|t| t.contains("app44")));
+        assert!(!last.iter().any(|t| t.contains("app39")));
+    }
+
+    #[test]
+    fn interface_pages_clamp_like_catalog_pages() {
+        use super::{Console, INTERFACES_PER_PAGE, Message, Program, State};
+        let status = torii::status::v1::GatewayStatus {
+            gateway_id: "fixture".into(),
+            observed_at_unix_ms: Some(5),
+            inventory_availability: torii::status::v1::InventoryAvailability::Available as i32,
+            interfaces: (0..INTERFACES_PER_PAGE + 4)
+                .map(|index| torii::status::v1::NetworkInterface {
+                    name: format!("iface{index}").into_bytes(),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let mut state = State::new(many_apps(1), Some(Ok(status)));
+        let _ = Console::update(&mut state, Message::InterfacesNext);
+        assert_eq!(state.interfaces_page, 1);
+        let _ = Console::update(&mut state, Message::InterfacesNext);
+        assert_eq!(state.interfaces_page, 1, "no page past the last one");
+        let _ = Console::update(&mut state, Message::InterfacesPrev);
+        assert_eq!(state.interfaces_page, 0);
+    }
+
+    #[test]
+    fn page_buttons_appear_only_where_a_page_exists() {
+        use super::{APPS_PER_PAGE, Console, Message, Program, State, catalog_view};
+        let mut state = State::new(many_apps(APPS_PER_PAGE + 5), None);
+        let _ = Console::update(&mut state, Message::CatalogNext);
+        assert_eq!(state.catalog_page, 1);
+        let _ = Console::update(&mut state, Message::CatalogNext);
+        assert_eq!(state.catalog_page, 1, "no page past the last one");
+        let _ = Console::update(&mut state, Message::CatalogPrev);
+        assert_eq!(state.catalog_page, 0);
+        let _ = Console::update(&mut state, Message::CatalogPrev);
+        assert_eq!(state.catalog_page, 0, "no page before the first");
+        // One page of rows must not offer controls that would do nothing.
+        let single = catalog_view(&many_apps(APPS_PER_PAGE), 0);
+        let single = fusuma::doc::built::<Message, _>(&single);
+        assert!(
+            !single.texts().iter().any(|t| t.contains("Next page")),
+            "{single:?}"
+        );
+    }
+
     #[test]
     fn injected_catalog_is_visible_in_fusuma_tree() {
         let state = sample_catalog();
-        let view = catalog_view(&state);
+        let view = catalog_view(&state, 0);
         assert!(
             fusuma::doc::built::<Message, _>(&view)
                 .texts()
