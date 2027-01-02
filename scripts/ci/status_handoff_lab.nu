@@ -35,6 +35,60 @@ def as-user [user: string, command: list<string>] {
     probe (["runuser" "-u" $user "--"] ++ $command)
 }
 
+# ── Fixture-only mTLS material and a bounded HTTPS probe ─────────────────────
+# The service keeps mandatory mutual TLS, so the lab mints its own throwaway
+# authority and leaves every certificate file in a reader-owned 0700 directory.
+# Nothing here is a credential for any real endpoint.
+def leaf [directory: string, name: string, extensions: string] {
+    let key = ($directory | path join $"($name).key")
+    let csr = ($directory | path join $"($name).csr")
+    let cert = ($directory | path join $"($name).pem")
+    let ext = ($directory | path join $"($name).ext")
+    $extensions | save --force --raw $ext
+    checked [openssl req -newkey rsa:2048 -nodes -subj $"/CN=($name)" -keyout $key -out $csr] | ignore
+    checked [openssl x509 -req -in $csr -CA ($directory | path join ca.pem) -CAkey ($directory | path join ca.key) -CAcreateserial -days 1 -extfile $ext -out $cert] | ignore
+    checked [openssl x509 -in $cert -outform DER -out ($directory | path join $"($name).der")] | ignore
+    checked [openssl pkcs8 -topk8 -nocrypt -in $key -outform DER -out ($directory | path join $"($name).key.der")] | ignore
+    {cert: ($directory | path join $"($name).der"), key: ($directory | path join $"($name).key.der"), pem: $cert, pem_key: $key}
+}
+
+def make-certs [directory: string] {
+    checked [openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=torii-handoff-lab-ca -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,digitalSignature -keyout ($directory | path join ca.key) -out ($directory | path join ca.pem)] | ignore
+    checked [openssl x509 -in ($directory | path join ca.pem) -outform DER -out ($directory | path join ca.der)] | ignore
+    {
+        ca: ($directory | path join ca.der)
+        ca_pem: ($directory | path join ca.pem)
+        server: (leaf $directory server "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n")
+        client: (leaf $directory client "extendedKeyUsage=clientAuth\n")
+    }
+}
+
+# Status line and body of one HTTP/1.1 response; a handshake failure has neither.
+def http-parts [text: string] {
+    let lines = ($text | lines)
+    let status = ($lines | where {|line| $line =~ '^HTTP/1\.[01] [0-9]{3}' } | first | default '')
+    if ($status | is-empty) {
+        return {status: '', body: ''}
+    }
+    let blank = ($lines | enumerate | where {|line| ($line.item | str trim) == '' } | get -o index.0)
+    let body = if $blank == null { '' } else { $lines | skip ($blank + 1) | str join '' }
+    {status: ($status | str trim), body: $body}
+}
+
+def mtls-get [port: int, material: record, with_client: bool] {
+    let request = "GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let result = if $with_client {
+        ($request | ^openssl s_client -quiet -ign_eof -connect $"127.0.0.1:($port)" -verify_hostname localhost -CAfile $material.ca_pem -cert $material.client.pem -key $material.client.pem_key | complete)
+    } else {
+        ($request | ^openssl s_client -quiet -ign_eof -connect $"127.0.0.1:($port)" -verify_hostname localhost -CAfile $material.ca_pem | complete)
+    }
+    http-parts $result.stdout
+}
+
+def service-config [port: int, material: record, snapshot: string] {
+    $"listen = '127.0.0.1:($port)'\nmax_workers = 2\nserver_cert_der = '($material.server.cert)'\nserver_key_pkcs8_der = '($material.server.key)'\nclient_ca_der = ['($material.ca)']\nsnapshot_protobuf = '($snapshot)'\nsnapshot_max_age_secs = 30\n"
+}
+
 # The fixed evidence matrix. Modes are octal digits as `stat` prints them; the
 # observed file mode is what the fixture writer must produce, including the
 # masked group-write bit a default umask removes.
@@ -119,7 +173,8 @@ def same-mode [left: string, right: string] {
     (octal-mode $left) == (octal-mode $right)
 }
 
-def run-lab [fixture: string, torii: string] {
+def run-lab [fixture: string, torii: string, status: string] {
+    let status_path = $status
     let scratch = ((checked [mktemp -d /tmp/torii-handoff.XXXXXXXX]).stdout | str trim)
     require (($scratch | path exists) and ($scratch | path type) == 'dir') "unexpected scratch directory"
     # A private temporary directory is not traversable by the fixture users.
@@ -355,6 +410,75 @@ def run-lab [fixture: string, torii: string] {
         require (not (($grouped | path join $file_name) | path exists)) "the refused publisher still wrote a snapshot"
         print 'status_handoff_lab_publisher_refuses_group=passed'
 
+        # ── The real foreground service, as the separate reader identity ─────
+        # Not a model: `torii-status --sigterm` under the reader UID, loopback
+        # only, with mandatory fixture mTLS and the snapshot published above.
+        let service = ($scratch | path join service)
+        checked [mkdir $service] | ignore
+        checked [chown $"($names.reader):($reader_primary)" $service] | ignore
+        checked [chmod '0700' $service] | ignore
+        let material = (make-certs $service)
+        # The throwaway authority's files, including the server key, belong to the
+        # reader alone: fixture-only material in a 0700 directory.
+        checked [chown -R $"($names.reader):($reader_primary)" $service] | ignore
+        let port = (random int 42000..52000)
+        let status_config = ($service | path join status.toml)
+        (service-config $port $material $handoff_file) | save --force --raw $status_config
+        let now_ms = (((date now | format date '%s') | into int) * 1000)
+        let publish_at = {|observed: int|
+            as-user $names.publisher [ $fixture_path publish-handoff-descriptor $descriptor $handoff_file ($UID_PUBLISHER | into string) ($GID_HANDOFF | into string) ($observed | into string) ]
+        }
+        let fresh = (do $publish_at $now_ms)
+        require ($fresh.code == 0) $"the service snapshot could not be published: ($fresh.stderr)"
+        let status_log = ($service | path join status.log)
+        let job = (job spawn {
+            ^setpriv --reuid ($UID_READER | into string) --regid ($reader_primary | into string) --init-groups $status_path --sigterm $status_config out+err> $status_log
+        })
+
+        mut served = {status: '', body: ''}
+        mut listening = false
+        for _ in 0..99 {
+            $served = (mtls-get $port $material true)
+            if ($served.status | str contains ' 200') { $listening = true; break }
+            sleep 100ms
+        }
+        require $listening $"the reader-UID service never served a valid snapshot: ($served.status) ($status_log | path exists | and { open --raw $status_log })"
+        require (($served.body | str length) > 0) 'the served snapshot body is empty'
+        print 'status_handoff_lab_service_start=passed'
+
+        # The mandatory client certificate is still required, and the service
+        # re-reads the file: a stale observation becomes 503, not old data.
+        let anonymous = (mtls-get $port $material false)
+        require (not ($anonymous.status | str contains ' 200')) 'the service answered without a client certificate'
+        print 'status_handoff_lab_service_requires_client_cert=passed'
+
+        let stale = (do $publish_at ($now_ms - 3_600_000))
+        require ($stale.code == 0) $"the stale snapshot could not be published: ($stale.stderr)"
+        let stale_response = (mtls-get $port $material true)
+        require ($stale_response.status | str contains ' 503') $"a stale snapshot was not refused: ($stale_response.status)"
+        print 'status_handoff_lab_service_stale=passed'
+
+        let replaced = (do $publish_at $now_ms)
+        require ($replaced.code == 0) $"the replacement snapshot could not be published: ($replaced.stderr)"
+        let refreshed = (mtls-get $port $material true)
+        require ($refreshed.status | str contains ' 200') $"the service did not recover after republication: ($refreshed.status)"
+        print 'status_handoff_lab_service_refresh=passed'
+
+        # Closed stdin does not stop the opt-in mode; SIGTERM does, and the
+        # process exits on its own within the fixture bound.
+        let found = (checked [pgrep -u ($UID_READER | into string) -f 'torii-status'])
+        let pid = ($found.stdout | str trim | lines | first | default '')
+        require ($pid =~ '^[0-9]+$') 'the reader-UID service PID was not found'
+        checked [kill -TERM $pid] | ignore
+        mut stopped = false
+        for _ in 0..99 {
+            if (probe [kill -0 $pid]).code != 0 { $stopped = true; break }
+            sleep 100ms
+        }
+        require $stopped 'SIGTERM did not stop the reader-UID service within the fixture bound'
+        print 'status_handoff_lab_service_sigterm=passed'
+        try { job kill $job } catch { }
+
         {ok: true, error: ''}
     } catch {|err| {ok: false, error: $err.msg} })
 
@@ -374,27 +498,29 @@ def run-lab [fixture: string, torii: string] {
     print 'status_handoff_lab=passed'
 }
 
-def main [--inside, --fixture: string, --torii: string] {
+def main [--inside, --fixture: string, --torii: string, --status: string] {
     require (($nu.os-info.name == 'linux') and ($env.GITHUB_ACTIONS? == 'true') and ($env.RUNNER_ENVIRONMENT? == 'github-hosted') and ($env.GITHUB_EVENT_NAME? == 'workflow_dispatch')) 'requires a manually dispatched disposable GitHub Linux VM'
     let root = ($env.CURRENT_FILE | path dirname | path join .. .. | path expand)
     cd $root
     if $inside {
         require ((^id -u | str trim) == '0') 'requires root inside disposable VM'
-        require ($fixture != null and $torii != null) 'requires prebuilt fixture and publisher binaries'
-        run-lab $fixture $torii
+        require ($fixture != null and $torii != null and $status != null) 'requires prebuilt fixture, publisher and service binaries'
+        run-lab $fixture $torii $status
     } else {
         # Builds and unit tests only: no user, group, UID or permission is
         # touched here. The module tests are Linux-only, so this is where they
         # actually run rather than being cross-compiled.
         ^cargo test --locked -p torii --lib status_handoff_publish -- --nocapture
         ^cargo build --locked -p torii --example status_handoff_fixture --bin torii
+        ^cargo build --locked -p torii-controller --bin torii-status
         # setfacl measures the ACL refusal; without it the lab says so instead.
         ^sudo -n apt-get update -qq
         ^sudo -n apt-get install -y -qq acl
         require ((^which runuser | complete).exit_code == 0) 'runuser is required on the disposable runner'
         let fixture = ($root | path join target debug examples status_handoff_fixture)
         let torii = ($root | path join target debug torii)
-        require (($fixture | path exists) and ($torii | path exists)) 'the fixture or publisher binary is missing'
-        ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --fixture $fixture --torii $torii
+        let status = ($root | path join target debug torii-status)
+        require (($fixture | path exists) and ($torii | path exists) and ($status | path exists)) 'a fixture, publisher or service binary is missing'
+        ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --fixture $fixture --torii $torii --status $status
     }
 }
