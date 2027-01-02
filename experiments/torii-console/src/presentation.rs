@@ -230,13 +230,13 @@ pub(crate) fn page_window(total: usize, page: usize, per_page: usize) -> Window 
         page,
         pages,
         first,
-        last: total.min(first + per_page.max(1)),
+        last: total.min(first.saturating_add(per_page.max(1))),
     }
 }
 
 /// Next page index for `total` rows, never past the last page.
 fn step_page(page: usize, total: usize, per_page: usize) -> usize {
-    (page + 1).min(page_count(total, per_page) - 1)
+    page.saturating_add(1).min(page_count(total, per_page) - 1)
 }
 
 /// Rows the catalog can page through; an error or empty list has none.
@@ -441,6 +441,13 @@ mod tests {
         assert_eq!(state.interfaces_page, 1, "no page past the last one");
         let _ = Console::update(&mut state, Message::InterfacesPrev);
         assert_eq!(state.interfaces_page, 0);
+    }
+
+    #[test]
+    fn pagination_arithmetic_clamps_at_integer_limits() {
+        let window = super::page_window(usize::MAX, usize::MAX, 2);
+        assert_eq!((window.first, window.last), (usize::MAX - 1, usize::MAX));
+        assert_eq!(super::step_page(usize::MAX, 3, 2), 1);
     }
 
     #[test]
