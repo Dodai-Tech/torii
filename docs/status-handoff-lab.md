@@ -53,7 +53,21 @@ privileged phase.
 3. **Least privilege.** On the accepted handoff the reader reads the snapshot,
    then must fail to create a file, replace the snapshot by rename, or change its
    mode. The snapshot must still read identically afterwards.
-4. **The descriptor-backed prototype.** `publish-handoff-descriptor` calls the
+4. **Inert child supervision.** Run as the *reader* UID in its own `0700`
+   directory, `supervise-inert` spawns its immediate `Child` twice from the same
+   executable: an inert "primary" and a decoy. Each child must report readiness
+   within a bounded window, and the report must say `stdin=eof`, which is what
+   makes a supervisor that keeps stdin open fail here instead of looking green.
+   The parent records pid, `/proc` start time and executable before signalling,
+   refuses to signal if that identity changed, sends `SIGTERM` to that pid only,
+   reaps with a bounded wait (one escalation, then bounded again), and requires
+   the decoy — same executable, same name — to still be alive afterwards. A kill
+   by name or by process group fails the phase. The primary failure is always
+   reported before any cleanup failure. Markers:
+   `status_handoff_lab_supervision`, and the example's own bounded negative tests
+   (stale identity is never signalled, readiness and reaping deadlines) run in
+   the build phase above the privileged one.
+5. **The descriptor-backed prototype.** `publish-handoff-descriptor` calls the
    real [`status_handoff_publish`](status-descriptor-handoff.md) library as the
    publisher: it publishes `0750`/`0640` from a verified descriptor, and the lab
    requires the directory and file modes and the numeric owner and group to be
@@ -73,7 +87,7 @@ privileged phase.
    `status_handoff_lab_descriptor_refuses_symlink`, and
    `status_handoff_lab_descriptor_acl` (`=unavailable` when this filesystem has no
    ACL support, which is reported rather than skipped silently).
-5. **The current publisher, unchanged.** `torii status-publish` publishes into a
+6. **The current publisher, unchanged.** `torii status-publish` publishes into a
    private `0700` directory and reports `0600`; the separate reader is then denied
    with `PermissionDenied`. The same publisher **refuses** a `0750` directory with
    `snapshot directory must be private`. That is the negative result that matters:
@@ -81,6 +95,7 @@ privileged phase.
    publisher, and this lab does not change it.
 
 Passing markers are `status_handoff_lab_identities`,
+`status_handoff_lab_supervision`,
 `status_handoff_lab_case_<name>`, `status_handoff_lab_matrix`,
 `status_handoff_lab_least_privilege`,
 `status_handoff_lab_publisher_private`,
@@ -106,16 +121,24 @@ Passing markers are `status_handoff_lab_identities`,
 - **Group membership is itself a broadening.** The reader's supplementary group
   would also read any other file created with that group and mode; the lab shows
   the mechanism, not a minimal privilege set for a real deployment.
+- **Supervision here is inert.** The children are this fixture, not
+  `torii-status`: no TLS, no listener, no drain, no worker thread and no service
+  manager are involved. `SIGTERM` is observed through the default disposition, so
+  this does not prove that a real service drains in-flight work, that a blocked
+  write is interruptible, or that a supervisor enforces its own timeout. It also
+  proves nothing about signalling *another* UID's process, which needs privilege.
 - **No service manager, refresh, or freshness.** Nothing here starts
   `torii-status`, exercises `--sigterm`, staleness, or 503 behaviour; those are
   separate slices. The service-under-reader experiment was reverted from `main`.
   Hosted attempts failed during [certificate setup](https://github.com/Dodai-Tech/torii/actions/runs/53271365274),
   [identity cleanup](https://github.com/Dodai-Tech/torii/actions/runs/53271601728),
   and [signal/error handling](https://github.com/Dodai-Tech/torii/actions/runs/53271791960).
-  None verified service access under a separate identity. The next fixture should
-  establish child startup and PID-scoped reaping with an inert process first,
-  while preserving the original readiness error even if cleanup also fails.
-  The local, unprivileged observation
+  None verified service access under a separate identity. Phase 4 now covers the
+  prerequisite the reverted attempt lacked — child startup, bounded readiness
+  with closed stdin, identity-checked signalling and reaping — and the cleanup
+  path reports the primary failure before any cleanup diagnosis instead of
+  letting a non-string or signal error replace it. The local, unprivileged
+  observation
   stands: with fixture mTLS the unchanged service answered `503` for a stale
   fixture snapshot and refused a client without a certificate, while stdin EOF
   ended it immediately — which is exactly the stdin blocker that `--sigterm`

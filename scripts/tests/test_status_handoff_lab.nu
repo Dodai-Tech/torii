@@ -5,7 +5,7 @@
 # creates a user, a group or a permission.
 use std/assert
 use runner.nu *
-use ../ci/status_handoff_lab.nu [accepted-cases access cases octal-mode parse-report]
+use ../ci/status_handoff_lab.nu [accepted-cases access cases compose-failure describe-error octal-mode parse-report]
 
 def "test handoff lab: a reader needs directory search and file read" [] {
     assert equal (access "750" "640") {group_read: true, other_read: false, write: false}
@@ -71,6 +71,55 @@ def "test handoff lab: reports are parsed strictly" [] {
     ] {
         assert error { parse-report $bad } $"($bad) was accepted as a report"
     }
+}
+
+def "test handoff lab: a supervision report names its two children" [] {
+    let report = (parse-report "status_handoff_fixture op=supervise-inert ok children=2 stdin=eof identity=verified primary=signalled decoy=intact reaped=2 stopped=signalled primary_pid=41 decoy_pid=40")
+    assert equal $report.op "supervise-inert"
+    assert (not $report.denied)
+    assert equal ($report.fields | get children) "2"
+    assert equal ($report.fields | get stdin) "eof"
+    assert equal ($report.fields | get identity) "verified"
+    assert equal ($report.fields | get primary) "signalled"
+    assert equal ($report.fields | get decoy) "intact"
+    assert equal ($report.fields | get reaped) "2"
+    assert equal ($report.fields | get primary_pid) "41"
+    # A supervision failure is a denial with its own operation, not a write.
+    let denied = (parse-report "status_handoff_fixture op=supervise-inert denied kind=TimedOut message=no readiness report within the deadline")
+    assert $denied.denied
+    assert equal ($denied.fields | get kind) "TimedOut"
+}
+
+def "test handoff lab: failures stay printable and keep the primary reason" [] {
+    let caught = (try { ^sh -c 'exit 7' } catch {|err| {ok: false, error: $err} })
+    let printable = (describe-error 'lab error' $caught.error)
+    assert ($printable | str starts-with "lab error: ") $"unexpected description: ($printable)"
+    assert ($printable | str contains "7") $"the exit status is missing: ($printable)"
+
+    # A record without a string `msg` must still describe, never throw, never be empty.
+    let record = (describe-error 'lab error' {kind: terminated_by_signal, msg: {}})
+    assert ($record | str contains "terminated_by_signal") $"the kind is missing: ($record)"
+    assert (($record | str trim | is-not-empty)) "the description is empty"
+
+    let unprintable = (describe-error 'lab error' {msg: {}})
+    assert (($unprintable | str trim | is-not-empty)) "an unprintable error produced no text"
+
+    # Cleanup diagnostics are appended after the primary failure, never instead.
+    let primary = (try { ^sh -c 'exit 9' } catch {|err| $err })
+    let alone = (compose-failure $primary [])
+    assert ($alone | str starts-with "lab error: ") $"unexpected composition: ($alone)"
+    assert (not ($alone | str contains "cleanup")) $"cleanup appeared without a failure: ($alone)"
+    let with_cleanup = (compose-failure $primary ["cannot delete user torii-hp-x-status: userdel: user is currently used by process 12"])
+    assert ($with_cleanup | str starts-with "lab error: ") $"the primary failure is not first: ($with_cleanup)"
+    assert ($with_cleanup | str contains "9") $"the primary failure was dropped: ($with_cleanup)"
+    assert ($with_cleanup | str contains "cleanup also failed: cannot delete user") $"the cleanup detail was dropped: ($with_cleanup)"
+
+    # A run that only failed to clean up reports the cleanup, with no blank prefix.
+    let cleanup_only = (compose-failure '' ["cannot delete group torii-hl-x-handoff"])
+    assert ($cleanup_only | str starts-with "cleanup failed: ") $"unexpected composition: ($cleanup_only)"
+    assert (not ($cleanup_only | str starts-with ";")) $"a blank primary left a separator: ($cleanup_only)"
+    # A clean run composes text rather than an empty string.
+    assert ((compose-failure '' []) | str trim | is-not-empty) "a clean run produced no text"
 }
 
 def main [] { run-tests }

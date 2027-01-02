@@ -35,6 +35,37 @@ def as-user [user: string, command: list<string>] {
     probe (["runuser" "-u" $user "--"] ++ $command)
 }
 
+# A Nushell error is not always a string: a command killed by a signal carries a
+# record whose `msg` may not convert. Reporting must never replace the original
+# failure, so every part is read defensively and an unprintable value still
+# yields text.
+export def describe-error [subject: string, error] {
+    let kind = (try { $error.kind | into string } catch { '' })
+    let code = (try { $error.exit_code | into string } catch { '' })
+    let message = (try { $error.msg | into string } catch { '' })
+    let whole = (try { $error | into string } catch { 'unprintable error' })
+    let detail = (if ($message | str trim | is-empty) { $whole } else { $message })
+    let status = (if ($code | str trim | is-empty) { '' } else { $"exit ($code)" })
+    [$subject $kind $status $detail] | where {|part| ($part | str trim | is-not-empty) } | str join ': '
+}
+
+# The primary failure is reported first and always survives a cleanup failure;
+# cleanup diagnostics are appended, never substituted.
+export def compose-failure [primary, cleanup: list<string>] {
+    # The empty subject keeps an empty error empty, so cleanup is not prefixed
+    # with a blank "lab error".
+    let detail = (describe-error '' $primary)
+    let has_primary = (not ($detail | str trim | is-empty))
+    let described = $"lab error: ($detail)"
+    if ($cleanup | is-empty) {
+        if $has_primary { $described } else { 'lab error: no failure recorded' }
+    } else if $has_primary {
+        $"($described); cleanup also failed: ($cleanup | str join '; ')"
+    } else {
+        $"cleanup failed: ($cleanup | str join '; ')"
+    }
+}
+
 # The fixed evidence matrix. Modes are octal digits as `stat` prints them; the
 # observed file mode is what the fixture writer must produce, including the
 # masked group-write bit a default umask removes.
@@ -222,6 +253,27 @@ def run-lab [fixture: string, torii: string] {
         require ($after.stdout == $before.stdout) "the snapshot changed after the reader probes"
         print 'status_handoff_lab_least_privilege=passed'
 
+        # Inert child supervision as the separate reader UID: spawn its own
+        # immediate children, require a bounded readiness report that proves
+        # closed stdin, signal by recorded identity only, reap, and prove a
+        # same-executable decoy survived. Nothing is matched or killed by name
+        # and no process group is signalled.
+        let supervisor = ($scratch | path join supervisor)
+        checked [mkdir $supervisor] | ignore
+        checked [chown $"($names.reader):($reader_primary)" $supervisor] | ignore
+        checked [chmod '0700' $supervisor] | ignore
+        let supervised = (as-user $names.reader [ $fixture_path supervise-inert $supervisor 5000 5000 ])
+        require ($supervised.code == 0) $"the inert supervisor failed: ($supervised.stderr)"
+        let supervised_report = (parse-report $supervised.stdout)
+        for expected in [children=2 stdin=eof identity=verified primary=signalled decoy=intact reaped=2] {
+            let pair = ($expected | split row '=')
+            require (($supervised_report.fields | get -o ($pair | get 0)) == ($pair | get 1)) $"the supervisor reported ($expected) as ($supervised_report.fields | get -o ($pair | get 0))"
+        }
+        # Both readiness reports stayed; the fixture renamed no temporary file
+        # away and left no orphan behind in its own directory.
+        require ((ls -a $supervisor | length) == 2) $"the supervision directory holds (ls -a $supervisor | get name | str join ', ')"
+        print 'status_handoff_lab_supervision=passed'
+
         # The real descriptor-backed prototype, not the mode-matrix model: it
         # publishes exactly one shape (directory 0750, file 0640) from a
         # verified descriptor and never calls chmod or chown.
@@ -356,7 +408,7 @@ def run-lab [fixture: string, torii: string] {
         print 'status_handoff_lab_publisher_refuses_group=passed'
 
         {ok: true, error: ''}
-    } catch {|err| {ok: false, error: $err.msg} })
+    } catch {|err| {ok: false, error: $err} })
 
     mut failures = []
     for user in ($created_users | reverse) {
@@ -367,10 +419,12 @@ def run-lab [fixture: string, torii: string] {
         let removed = (probe [groupdel $names.group])
         if $removed.code != 0 { $failures = ($failures | append $"cannot delete group ($names.group): ($removed.stderr)") }
     }
-    let rm_error = (try { rm -rf $scratch; '' } catch {|err| $err.msg })
+    let rm_error = (try { rm -rf $scratch; '' } catch {|err| describe-error 'cannot remove the scratch directory' $err })
     if $rm_error != '' { $failures = ($failures | append $rm_error) }
-    if ($failures | is-not-empty) { error make {msg: $"cleanup failed: ($failures | str join '; '); lab error: ($result.error)"} }
-    if not $result.ok { error make {msg: $result.error} }
+    # The primary failure is reported first and is never replaced by cleanup.
+    let description = (compose-failure $result.error $failures)
+    if not $result.ok { error make {msg: $description} }
+    if ($failures | is-not-empty) { error make {msg: $description} }
     print 'status_handoff_lab=passed'
 }
 
@@ -387,6 +441,10 @@ def main [--inside, --fixture: string, --torii: string] {
         # touched here. The module tests are Linux-only, so this is where they
         # actually run rather than being cross-compiled.
         ^cargo test --locked -p torii --lib status_handoff_publish -- --nocapture
+        # The inert-supervision helper is Linux-only, so its bounded negative
+        # paths (identity reuse, readiness deadline, reaping deadline) run here
+        # instead of being cross-compiled elsewhere.
+        ^cargo test --locked -p torii --example status_handoff_fixture -- --nocapture
         ^cargo build --locked -p torii --example status_handoff_fixture --bin torii
         # setfacl measures the ACL refusal; without it the lab says so instead.
         ^sudo -n apt-get update -qq
