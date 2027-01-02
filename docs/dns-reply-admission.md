@@ -98,6 +98,13 @@ pointer, a dangling pointer, a reserved label type, a name over 255 octets, a
 backwards pointer chain that must be followed, and the record bound at 64 and
 65. Unit tests in the module cover registration and name parsing.
 
+`crates/torii-apps/tests/dns_proxy_orchestrator.rs` also feeds admission
+verdicts into the orchestrator using an in-memory transport and scripted time.
+Unrelated or truncated replies produce no policy event before the deadline.
+At the deadline the fixture cancels the primary before sending to the fallback;
+a matching NXDOMAIN then completes as a negative answer. This checks the
+composition, not socket cancellation, resolver behavior, or a deployed proxy.
+
 Mutation probes were run by hand on three conditions. Removing the reserved-`Z`
 check made the suite fail; relaxing "strictly earlier" to "not later" made the
 name tests hang, because a self-referential pointer no longer terminates. The

@@ -1,9 +1,10 @@
-//! Fake transport tests: no sockets or DNS packets.
+//! Fake transport tests: no sockets; DNS datagrams are in-memory fixtures.
 use std::net::Ipv4Addr;
 use torii_apps::apps::{self, Architecture, InstallRequest};
 use torii_apps::dns_adoption::{self, Fallback, Request};
 use torii_apps::dns_proxy_orchestrator::{Error, Orchestrator, Reply, Step, Transport};
 use torii_apps::dns_proxy_policy::{Answer, Attempt};
+use torii_apps::dns_reply_admission::{self, Outstanding, Question, Verdict};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
@@ -208,5 +209,74 @@ fn failed_cancellation_withholds_even_a_valid_answer() -> Result<(), String> {
         Err(Error::Transport("cancel"))
     );
     assert_eq!(p.start(2), Err(Error::Sealed));
+    Ok(())
+}
+
+#[test]
+fn ignored_datagrams_wait_for_deadline_before_fallback_nxdomain_completes() -> Result<(), String> {
+    // Fixed A IN query for www.example.com. No resolver or socket is involved.
+    const QUERY: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07example\x03com\x00\x00\x01\x00\x01";
+
+    let route = |p: &mut Orchestrator<Fake>, now, attempt, verdict: Verdict| {
+        verdict
+            .reply()
+            .map(|reply| p.reply(now, attempt, reply))
+            .transpose()
+    };
+
+    let question = Question::from_query(QUERY).expect("fixture query");
+    let primary_question = Outstanding::new(question.clone(), 0x1234, primary());
+    let fallback_question = Outstanding::new(question, 0x1235, fallback());
+
+    let mut p = proxy(Fake::default())?;
+    assert_eq!(p.start(0), Ok(Step::Pending));
+    let first = last_send(&p);
+
+    let mut nxdomain = QUERY.to_vec();
+    nxdomain[2..4].copy_from_slice(&[0x81, 0x83]); // QR, RD, RA, NXDOMAIN
+    let unrelated = dns_reply_admission::admit(&primary_question, fallback(), &nxdomain);
+    assert_eq!(unrelated, Verdict::Unrelated);
+    assert_eq!(route(&mut p, 1, first, unrelated), Ok(None));
+
+    let mut truncated = QUERY.to_vec();
+    truncated[2..4].copy_from_slice(&[0x83, 0x80]); // QR, TC, RD, RA
+    let truncated = dns_reply_admission::admit(&primary_question, primary(), &truncated);
+    assert_eq!(truncated, Verdict::Truncated);
+    assert_eq!(route(&mut p, 99, first, truncated), Ok(None));
+    assert_eq!(p.tick(99), Ok(Step::Pending));
+    assert_eq!(p.transport().calls, [Call::Send(primary(), first, 100)]);
+
+    // The independent clock reaches the deadline; successful cancellation
+    // must precede a send to the fallback.
+    assert_eq!(p.tick(100), Ok(Step::Pending));
+    let second = last_send(&p);
+    assert_ne!(first, second);
+    assert_eq!(
+        p.transport().calls,
+        [
+            Call::Send(primary(), first, 100),
+            Call::Cancel(first),
+            Call::Send(fallback(), second, 200),
+        ]
+    );
+
+    nxdomain[..2].copy_from_slice(&0x1235_u16.to_be_bytes());
+    let matched = dns_reply_admission::admit(&fallback_question, fallback(), &nxdomain);
+    assert_eq!(
+        matched,
+        Verdict::Answer {
+            answer: Answer::Negative,
+            rcode: 3,
+            answers: 0,
+        }
+    );
+    assert_eq!(
+        route(&mut p, 101, second, matched),
+        Ok(Some(Step::Complete {
+            attempt: second,
+            answer: Answer::Negative,
+        }))
+    );
+    assert_eq!(&p.transport().calls[3..], &[Call::Cancel(second)]);
     Ok(())
 }
