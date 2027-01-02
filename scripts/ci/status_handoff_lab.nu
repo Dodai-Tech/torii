@@ -192,7 +192,11 @@ def run-lab [fixture: string, torii: string, status: string, smoke: string] {
     let torii_path = ($binaries | path join torii)
     cp $fixture $fixture_path
     cp $torii $torii_path
-    checked [chmod '0755' $fixture_path $torii_path] | ignore
+    let status_path = ($binaries | path join torii-status)
+    let smoke_path = ($binaries | path join status_reader_smoke)
+    cp $status $status_path
+    cp $smoke $smoke_path
+    checked [chmod '0755' $fixture_path $torii_path $status_path $smoke_path] | ignore
     let config = ($binaries | path join gateway.toml)
     cp ($env.CURRENT_FILE | path dirname | path join .. .. examples gateway.toml) $config
     checked [chmod '0644' $config] | ignore
@@ -414,7 +418,7 @@ def run-lab [fixture: string, torii: string, status: string, smoke: string] {
         checked [mkdir $served] | ignore
         checked [chown $"($names.reader):($reader_primary)" $served] | ignore
         checked [chmod '0700' $served] | ignore
-        let smoke_result = (as-user $names.reader [ $smoke $served $status ])
+        let smoke_result = (as-user $names.reader [ $smoke_path $served $status_path ])
         require ($smoke_result.code == 0) $"the reader-identity service smoke failed: ($smoke_result.stderr)"
         let smoke_report = (parse-smoke ($smoke_result.stdout | lines | last))
         require ($smoke_report.passed) $"the smoke reported no success: ($smoke_result.stdout)"
@@ -423,7 +427,8 @@ def run-lab [fixture: string, torii: string, status: string, smoke: string] {
             require (($smoke_report.fields | get -o ($pair | get 0)) == ($pair | get 1)) $"the service smoke reported ($expected) as ($smoke_report.fields | get -o ($pair | get 0))"
         }
         require (($smoke_report.fields | get -o gateway) == 'reader-smoke') "the served snapshot is not the fresh fixture snapshot"
-        require (($smoke_report.fields | get -o uid) != '0') "the service ran as root"
+        let reader_uid = (checked [id -u $names.reader] | str trim)
+        require (($smoke_report.fields | get -o uid) == $reader_uid and $reader_uid != '0') "the service did not run as the configured reader"
         print 'status_handoff_lab_reader_mtls=passed'
 
         # Negative: the unchanged publisher, whose contract requires privacy.
