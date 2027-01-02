@@ -108,10 +108,14 @@ Passing markers are `status_handoff_lab_identities`,
   the mechanism, not a minimal privilege set for a real deployment.
 - **No service manager, refresh, or freshness.** Nothing here starts
   `torii-status`, exercises `--sigterm`, staleness, or 503 behaviour; those are
-  separate slices. An attempt to run the real service here as the reader UID was
-  withdrawn before merge: the spawned job was killed before any request was
-  served and the run reported a non-string error, so nothing about the service
-  under a separate identity is verified. The local, unprivileged observation
+  separate slices. The service-under-reader experiment was reverted from `main`.
+  Hosted attempts failed during [certificate setup](https://github.com/Dodai-Tech/torii/actions/runs/53271365274),
+  [identity cleanup](https://github.com/Dodai-Tech/torii/actions/runs/53271601728),
+  and [signal/error handling](https://github.com/Dodai-Tech/torii/actions/runs/53271791960).
+  None verified service access under a separate identity. The next fixture should
+  establish child startup and PID-scoped reaping with an inert process first,
+  while preserving the original readiness error even if cleanup also fails.
+  The local, unprivileged observation
   stands: with fixture mTLS the unchanged service answered `503` for a stale
   fixture snapshot and refused a client without a certificate, while stdin EOF
   ended it immediately — which is exactly the stdin blocker that `--sigterm`
