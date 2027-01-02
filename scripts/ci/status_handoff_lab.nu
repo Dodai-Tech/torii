@@ -46,23 +46,14 @@ def leaf [directory: string, name: string, extensions: string] {
     let ext = ($directory | path join $"($name).ext")
     $extensions | save --force --raw $ext
     checked [openssl req -newkey rsa:2048 -nodes -subj $"/CN=($name)" -keyout $key -out $csr] | ignore
-    # The serial file belongs in the certificate directory, never the checkout.
-    checked [openssl x509 -req -in $csr -CA ($directory | path join ca.pem) -CAkey ($directory | path join ca.key) -CAcreateserial -CAserial ($directory | path join ca.srl) -days 1 -extfile $ext -out $cert] | ignore
+    checked [openssl x509 -req -in $csr -CA ($directory | path join ca.pem) -CAkey ($directory | path join ca.key) -CAcreateserial -days 1 -extfile $ext -out $cert] | ignore
     checked [openssl x509 -in $cert -outform DER -out ($directory | path join $"($name).der")] | ignore
     checked [openssl pkcs8 -topk8 -nocrypt -in $key -outform DER -out ($directory | path join $"($name).key.der")] | ignore
     {cert: ($directory | path join $"($name).der"), key: ($directory | path join $"($name).key.der"), pem: $cert, pem_key: $key}
 }
 
 def make-certs [directory: string] {
-    # Each flag is one string: a bare `a,b` list element would split on the comma.
-    checked [
-        openssl req -x509 -newkey rsa:2048 -nodes -days 1
-        "-subj" "/CN=torii-handoff-lab-ca"
-        "-addext" "basicConstraints=critical,CA:TRUE"
-        "-addext" "keyUsage=critical,keyCertSign,digitalSignature"
-        "-keyout" ($directory | path join ca.key)
-        "-out" ($directory | path join ca.pem)
-    ] | ignore
+    checked [openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=torii-handoff-lab-ca -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,digitalSignature -keyout ($directory | path join ca.key) -out ($directory | path join ca.pem)] | ignore
     checked [openssl x509 -in ($directory | path join ca.pem) -outform DER -out ($directory | path join ca.der)] | ignore
     {
         ca: ($directory | path join ca.der)
