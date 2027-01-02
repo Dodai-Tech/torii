@@ -58,6 +58,36 @@ mod handoff {
         torii::status::observed(ID.to_owned(), Some(OBSERVED_MS), &[]).encode_to_vec()
     }
 
+    /// One labelled observation. The service phase needs a distinguishable id
+    /// per publication and a fresh timestamp for its own age check; nothing
+    /// about this value is authenticated.
+    #[cfg(target_os = "linux")]
+    fn labelled(id: &str, observed: u64) -> Vec<u8> {
+        use prost::Message;
+        torii::status::observed(id.to_owned(), Some(observed), &[]).encode_to_vec()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn label(text: &str) -> Option<&str> {
+        (!text.is_empty()
+            && text.len() <= 16
+            && text
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+        .then_some(text)
+    }
+
+    /// `now` or an explicit millisecond value; the caller owns the clock.
+    #[cfg(target_os = "linux")]
+    fn observation(text: &str) -> Option<u64> {
+        if text == "now" {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+            return u64::try_from(now.as_millis()).ok();
+        }
+        text.parse().ok()
+    }
+
     fn mode_of(path: &Path) -> io::Result<u32> {
         Ok(std::fs::metadata(path)?.permissions().mode() & 0o7777)
     }
@@ -127,9 +157,21 @@ mod handoff {
         file: &str,
         owner: &str,
         group: &str,
+        id: Option<&str>,
+        observed: Option<&str>,
     ) -> Result<String, Denial> {
         use torii::status_handoff_publish::{Expected, Publisher};
         let op = OP_DESCRIPTOR;
+        let id = match id {
+            None => ID,
+            Some(text) => label(text).ok_or_else(|| invalid(op, "unsafe snapshot label"))?,
+        };
+        let observed = match observed {
+            None => OBSERVED_MS,
+            Some(text) => {
+                observation(text).ok_or_else(|| invalid(op, "unreadable observation time"))?
+            }
+        };
         let number = |text: &str| -> Result<u32, Denial> {
             text.parse::<u32>()
                 .map_err(|_| invalid(op, "decimal uid and gid required"))
@@ -151,9 +193,12 @@ mod handoff {
         )
         .map_err(|error| Denial { op, error })?;
         let report = publisher
-            .publish(name, &payload())
+            .publish(name, &labelled(id, observed))
             .map_err(|error| Denial { op, error })?;
-        Ok(format!("bytes={}", report.bytes))
+        Ok(format!(
+            "bytes={} id={id} observed={observed}",
+            report.bytes
+        ))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -162,6 +207,8 @@ mod handoff {
         _file: &str,
         _owner: &str,
         _group: &str,
+        _id: Option<&str>,
+        _observed: Option<&str>,
     ) -> Result<String, Denial> {
         deny(
             OP_DESCRIPTOR,
@@ -602,7 +649,15 @@ mod handoff {
             }
             ["publish-handoff-descriptor", directory, file, owner, group] => Ok((
                 OP_DESCRIPTOR,
-                publish_descriptor(directory, file, owner, group)?,
+                publish_descriptor(directory, file, owner, group, None, None)?,
+            )),
+            ["publish-handoff-descriptor", directory, file, owner, group, id] => Ok((
+                OP_DESCRIPTOR,
+                publish_descriptor(directory, file, owner, group, Some(id), None)?,
+            )),
+            ["publish-handoff-descriptor", directory, file, owner, group, id, observed] => Ok((
+                OP_DESCRIPTOR,
+                publish_descriptor(directory, file, owner, group, Some(id), Some(observed))?,
             )),
             ["read", file] => Ok((OP_READ, read(file)?)),
             ["probe-write", directory, file] => Ok((OP_PROBE, probe_write(directory, file)?)),
@@ -627,7 +682,7 @@ mod handoff {
                 OP_PRIVATE,
                 invalid(
                     OP_PRIVATE,
-                    "usage: status_handoff_fixture publish-private FILE | publish-handoff DIR FILE MODE | publish-handoff-descriptor DIR FILE UID GID | read FILE | probe-write DIR FILE | supervise-inert DIR READY_MS STOP_MS",
+                    "usage: status_handoff_fixture publish-private FILE | publish-handoff DIR FILE MODE | publish-handoff-descriptor DIR FILE UID GID [ID [OBSERVED]] | read FILE | probe-write DIR FILE | supervise-inert DIR READY_MS STOP_MS",
                 )
                 .error,
             ),

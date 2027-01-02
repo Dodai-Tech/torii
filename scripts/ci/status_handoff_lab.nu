@@ -431,6 +431,66 @@ def run-lab [fixture: string, torii: string, status: string, smoke: string] {
         require (($smoke_report.fields | get -o uid) == $reader_uid and $reader_uid != '0') "the service did not run as the configured reader"
         print 'status_handoff_lab_reader_mtls=passed'
 
+        # Publisher-owned snapshot served by the real service, then refreshed
+        # after the publisher replaces it. The service never writes the
+        # snapshot; the marker file proves the first response completed before
+        # the replacement, so a single process must observe both observations.
+        let service_dir = ($scratch | path join service-handoff)
+        checked [mkdir $service_dir] | ignore
+        checked [chown $"($names.publisher):($names.group)" $service_dir] | ignore
+        checked [chmod '0750' $service_dir] | ignore
+        let service_file = ($service_dir | path join $file_name)
+        let labelled = {|directory: string, file: string, id: string|
+            as-user $names.publisher [ $fixture_path publish-handoff-descriptor $directory $file ($UID_PUBLISHER | into string) ($GID_HANDOFF | into string) $id now ]
+        }
+        let first_published = (do $labelled $service_dir $service_file 'handoff-a')
+        require ($first_published.code == 0) $"the first service publication failed: ($first_published.stderr)"
+        require (((parse-report $first_published.stdout).fields | get -o id) == 'handoff-a') 'the first publication reported another identity'
+        let work = ($scratch | path join service-reader)
+        checked [mkdir $work] | ignore
+        checked [chown $"($names.reader):($reader_primary)" $work] | ignore
+        checked [chmod '0700' $work] | ignore
+        let marker = ($work | path join first-response)
+        let smoke_out = ($work | path join smoke.out)
+        let smoke_err = ($work | path join smoke.err)
+        let job = (job spawn {
+            ^runuser -u $names.reader -- $smoke_path --handoff $work $service_file $marker 'handoff-b' $status_path out> $smoke_out err> $smoke_err
+        })
+        mut waited = 0
+        while (($marker | path exists) == false) and ($waited < 300) {
+            sleep 100ms
+            $waited = $waited + 1
+        }
+        require ($marker | path exists) $"the reader service never served the first response: (try { open --raw $smoke_err } catch { 'no diagnostics' })"
+        let second_published = (do $labelled $service_dir $service_file 'handoff-b')
+        require ($second_published.code == 0) $"the replacement publication failed: ($second_published.stderr)"
+        mut finished = 0
+        while ((job list | length) > 0) and ($finished < 400) {
+            sleep 100ms
+            $finished = $finished + 1
+        }
+        if (job list | length) > 0 {
+            job kill $job
+            error make {msg: "the reader service did not finish after the replacement"}
+        }
+        let handoff_report = if ($smoke_out | path exists) {
+            parse-smoke (open --raw $smoke_out)
+        } else {
+            error make {msg: "the reader service wrote no report"}
+        }
+        require ($handoff_report.passed) $"the handoff smoke reported no success: (try { open --raw $smoke_err } catch { 'no diagnostics' })"
+        for expected in [mode=handoff first=handoff-a refreshed=handoff-b readiness=observed status=200 stdin=closed sigterm=clean] {
+            let pair = ($expected | split row '=')
+            require (($handoff_report.fields | get -o ($pair | get 0)) == ($pair | get 1)) $"the handoff smoke reported ($expected) as ($handoff_report.fields | get -o ($pair | get 0))"
+        }
+        require (($handoff_report.fields | get -o uid) == $reader_uid) 'the handoff service did not run as the configured reader'
+        require (($handoff_report.fields | get -o snapshot_uid) == ($UID_PUBLISHER | into string)) 'the served snapshot was not owned by the publisher'
+        require (same-mode (stat-mode $service_file) '640') 'the replacement did not keep the least-privilege file mode'
+        require (((checked [stat -c %u $marker]).stdout | str trim) == $reader_uid) 'the marker was not written by the reader identity'
+        require ((ls -a $service_dir | length) == 1) $"the service wrote into the publisher directory: (ls -a $service_dir | get name | str join ', ')"
+        require ((($handoff_report.fields | get -o first) != ($handoff_report.fields | get -o refreshed))) 'the two responses were the same observation'
+        print 'status_handoff_lab_service_handoff=passed'
+
         # Negative: the unchanged publisher, whose contract requires privacy.
         let private = ($scratch | path join publisher-private)
         checked [mkdir $private] | ignore

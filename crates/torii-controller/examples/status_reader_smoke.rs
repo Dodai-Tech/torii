@@ -53,6 +53,8 @@ mod linux {
     const READY: Duration = Duration::from_secs(15);
     const EXCHANGE: Duration = Duration::from_secs(10);
     const EXIT: Duration = Duration::from_secs(15);
+    const REFRESH: Duration = Duration::from_secs(30);
+    const POLL: Duration = Duration::from_millis(50);
     const MAX_RESPONSE: usize = 64 * 1024;
 
     struct Authority {
@@ -258,8 +260,15 @@ mod linux {
         client: ClientConfig,
     }
 
-    /// Fixture certificates, one fresh snapshot and the service config.
-    fn prepare(directory: &Path) -> Result<Fixture, String> {
+    struct Materials {
+        server_cert: PathBuf,
+        server_key: PathBuf,
+        client_ca: PathBuf,
+        client: ClientConfig,
+    }
+
+    /// Fixture certificates and the matching mutual-TLS client.
+    fn materials(directory: &Path) -> Result<Materials, String> {
         let ca = authority();
         let (server_cert, server_key) = leaf(&ca, ExtendedKeyUsagePurpose::ServerAuth);
         let (client_cert, client_key) = leaf(&ca, ExtendedKeyUsagePurpose::ClientAuth);
@@ -271,36 +280,6 @@ mod linux {
         write_private(&server_key_path, server_key.secret_der())
             .map_err(|error| format!("server key: {error}"))?;
         write_private(&client_ca_path, ca.cert.der()).map_err(|error| format!("ca: {error}"))?;
-
-        let now_ms = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|error| format!("clock: {error}"))?
-                .as_millis(),
-        )
-        .map_err(|_| "clock out of range".to_owned())?;
-        let status = GatewayStatus {
-            gateway_id: "reader-smoke".into(),
-            observed_at_unix_ms: Some(now_ms),
-            ..Default::default()
-        };
-        let snapshot_path = directory.join("snapshot.pb");
-        write_private(&snapshot_path, &status.encode_to_vec())
-            .map_err(|error| format!("snapshot: {error}"))?;
-
-        let port = free_loopback_port().map_err(|error| format!("port: {error}"))?;
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        let config = directory.join("status.toml");
-        let text = format!(
-            "listen = {}\nmax_workers = 2\nserver_cert_der = {}\nserver_key_pkcs8_der = {}\nclient_ca_der = [{}]\nsnapshot_protobuf = {}\nsnapshot_max_age_secs = 60\n",
-            quote(&address.to_string()),
-            quote(&server_cert_path.to_string_lossy()),
-            quote(&server_key_path.to_string_lossy()),
-            quote(&client_ca_path.to_string_lossy()),
-            quote(&snapshot_path.to_string_lossy()),
-        );
-        write_private(&config, text.as_bytes()).map_err(|error| format!("config: {error}"))?;
-
         let mut roots = RootCertStore::empty();
         roots
             .add(ca.cert.der().clone())
@@ -312,12 +291,64 @@ mod linux {
             .with_root_certificates(roots)
             .with_client_auth_cert(vec![client_cert], client_key)
             .map_err(|error| format!("client auth: {error}"))?;
+        Ok(Materials {
+            server_cert: server_cert_path,
+            server_key: server_key_path,
+            client_ca: client_ca_path,
+            client,
+        })
+    }
+
+    /// Config for one loopback listener over the given snapshot path.
+    fn configure(
+        directory: &Path,
+        materials: &Materials,
+        snapshot: &Path,
+        max_age_secs: u64,
+    ) -> Result<Fixture, String> {
+        let port = free_loopback_port().map_err(|error| format!("port: {error}"))?;
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let config = directory.join("status.toml");
+        let text = format!(
+            "listen = {}\nmax_workers = 2\nserver_cert_der = {}\nserver_key_pkcs8_der = {}\nclient_ca_der = [{}]\nsnapshot_protobuf = {}\nsnapshot_max_age_secs = {max_age_secs}\n",
+            quote(&address.to_string()),
+            quote(&materials.server_cert.to_string_lossy()),
+            quote(&materials.server_key.to_string_lossy()),
+            quote(&materials.client_ca.to_string_lossy()),
+            quote(&snapshot.to_string_lossy()),
+        );
+        write_private(&config, text.as_bytes()).map_err(|error| format!("config: {error}"))?;
         Ok(Fixture {
             address,
             config,
             stderr: directory.join("status.stderr"),
-            client,
+            client: materials.client.clone(),
         })
+    }
+
+    /// Fixture certificates, one fresh snapshot and the service config.
+    fn prepare(directory: &Path) -> Result<Fixture, String> {
+        let materials = materials(directory)?;
+        let now_ms = now_ms()?;
+        let status = GatewayStatus {
+            gateway_id: "reader-smoke".into(),
+            observed_at_unix_ms: Some(now_ms),
+            ..Default::default()
+        };
+        let snapshot_path = directory.join("snapshot.pb");
+        write_private(&snapshot_path, &status.encode_to_vec())
+            .map_err(|error| format!("snapshot: {error}"))?;
+        configure(directory, &materials, &snapshot_path, 60)
+    }
+
+    fn now_ms() -> Result<u64, String> {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| format!("clock: {error}"))?
+                .as_millis(),
+        )
+        .map_err(|_| "clock out of range".to_owned())
     }
 
     fn spawn(
@@ -367,36 +398,29 @@ mod linux {
         }
     }
 
-    pub(super) fn run() -> Result<String, String> {
-        let args: Vec<_> = std::env::args_os().skip(1).collect();
-        let [directory, binary] = args.as_slice() else {
-            return Err("usage: status_reader_smoke ABSOLUTE_DIR ABSOLUTE_TORII_STATUS".to_owned());
-        };
-        let directory = PathBuf::from(directory);
-        let binary = PathBuf::from(binary);
-        if !directory.is_absolute() || !binary.is_absolute() {
-            return Err("absolute paths required".to_owned());
-        }
-        let metadata = std::fs::metadata(&directory).map_err(|error| format!("dir: {error}"))?;
+    const USAGE: &str = "usage: status_reader_smoke ABSOLUTE_DIR ABSOLUTE_TORII_STATUS | --handoff ABSOLUTE_WORKDIR ABSOLUTE_SNAPSHOT ABSOLUTE_MARKER AWAIT_ID ABSOLUTE_TORII_STATUS";
+
+    /// The caller's own directory, so fixture files are never written elsewhere.
+    fn caller_directory(path: &Path, effective: u32) -> Result<(), String> {
+        let metadata = std::fs::metadata(path).map_err(|error| format!("dir: {error}"))?;
         if !metadata.is_dir() {
             return Err("the directory argument is not a directory".to_owned());
-        }
-        let effective = effective_uid().map_err(|error| format!("uid: {error}"))?;
-        if effective == 0 {
-            return Err("this smoke must run as an unprivileged identity".to_owned());
         }
         if u64::from(effective) != u64::from(metadata.uid()) {
             return Err("the directory is not owned by the calling identity".to_owned());
         }
+        Ok(())
+    }
 
-        let fixture = prepare(&directory)?;
-        let (supervised, receiver) = spawn(&fixture, &binary)?;
-        let _ready = await_ready(&fixture.stderr, &receiver)?;
-        let served = get_status(fixture.address, &fixture.client)?;
-        if served.gateway_id != "reader-smoke" {
-            return Err(format!("unexpected gateway id: {}", served.gateway_id));
+    fn unprivileged() -> Result<u32, String> {
+        let effective = effective_uid().map_err(|error| format!("uid: {error}"))?;
+        if effective == 0 {
+            return Err("this smoke must run as an unprivileged identity".to_owned());
         }
-        let stopped = supervised.stop()?;
+        Ok(effective)
+    }
+
+    fn report(fixture: &Fixture, stopped: &str) -> Result<(), String> {
         if stopped != "clean" {
             return Err(format!("the service did not stop cleanly: {stopped}"));
         }
@@ -407,6 +431,171 @@ mod linux {
                 diagnostics.trim()
             ));
         }
+        Ok(())
+    }
+
+    /// The opt-in handoff mode: serve a snapshot this identity did not write.
+    struct Handoff {
+        workdir: PathBuf,
+        snapshot: PathBuf,
+        marker: PathBuf,
+        awaited: String,
+        binary: PathBuf,
+        effective: u32,
+    }
+
+    impl Handoff {
+        fn parse(args: &[std::ffi::OsString]) -> Result<Self, String> {
+            let [workdir, snapshot, marker, awaited, binary] = args else {
+                return Err(USAGE.to_owned());
+            };
+            let (workdir, snapshot, marker, binary) = (
+                PathBuf::from(workdir),
+                PathBuf::from(snapshot),
+                PathBuf::from(marker),
+                PathBuf::from(binary),
+            );
+            for path in [&workdir, &snapshot, &marker, &binary] {
+                if !path.is_absolute() {
+                    return Err("absolute paths required".to_owned());
+                }
+            }
+            let awaited = awaited
+                .to_str()
+                .ok_or_else(|| "the awaited id must be UTF-8".to_owned())?
+                .to_owned();
+            if awaited.is_empty()
+                || awaited.len() > 16
+                || !awaited
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                return Err("the awaited id must be a short lowercase label".to_owned());
+            }
+            let effective = unprivileged()?;
+            caller_directory(&workdir, effective)?;
+            Ok(Self {
+                workdir,
+                snapshot,
+                marker,
+                awaited,
+                binary,
+                effective,
+            })
+        }
+    }
+
+    /// Bounded read of a snapshot this identity is only allowed to read.
+    fn read_published(path: &Path, effective: u32) -> Result<(GatewayStatus, u32), String> {
+        let metadata = std::fs::metadata(path).map_err(|error| format!("snapshot: {error}"))?;
+        if !metadata.is_file() {
+            return Err("the handoff snapshot is not a regular file".to_owned());
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Err("the handoff snapshot is group or world writable".to_owned());
+        }
+        if u64::from(metadata.uid()) == u64::from(effective) {
+            return Err("the snapshot is owned by the serving identity".to_owned());
+        }
+        let file = std::fs::File::open(path).map_err(|error| format!("open: {error}"))?;
+        let mut bytes = Vec::new();
+        (&file)
+            .take(MAX_RESPONSE as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("read: {error}"))?;
+        let status = GatewayStatus::decode(bytes.as_slice())
+            .map_err(|error| format!("protobuf: {error}"))?;
+        Ok((status, metadata.uid()))
+    }
+
+    /// Wait, bounded, for the publisher to replace the snapshot's observation.
+    fn await_replacement(path: &Path, awaited: &str) -> Result<(), String> {
+        let deadline = Instant::now() + REFRESH;
+        let mut last = String::from("none");
+        while Instant::now() < deadline {
+            let file = std::fs::File::open(path).map_err(|error| format!("open: {error}"))?;
+            let mut bytes = Vec::new();
+            (&file)
+                .take(MAX_RESPONSE as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("read: {error}"))?;
+            let status = GatewayStatus::decode(bytes.as_slice())
+                .map_err(|error| format!("protobuf: {error}"))?;
+            if status.gateway_id == awaited {
+                return Ok(());
+            }
+            last = status.gateway_id;
+            std::thread::sleep(POLL);
+        }
+        Err(format!(
+            "no replacement appeared within the bound; the snapshot still says {last}"
+        ))
+    }
+
+    /// Serve a publisher-owned snapshot, then prove the service re-reads it
+    /// after an atomic replacement. The marker file is written only after the
+    /// first response, so the caller cannot publish the replacement earlier.
+    fn handoff(args: &[std::ffi::OsString]) -> Result<String, String> {
+        let plan = Handoff::parse(args)?;
+        let (published, owner) = read_published(&plan.snapshot, plan.effective)?;
+        let first = published.gateway_id;
+        if first == plan.awaited {
+            return Err("the replacement was published before the first response".to_owned());
+        }
+        let materials = materials(&plan.workdir)?;
+        let fixture = configure(&plan.workdir, &materials, &plan.snapshot, 300)?;
+        let (supervised, receiver) = spawn(&fixture, &plan.binary)?;
+        let _ready = await_ready(&fixture.stderr, &receiver)?;
+        let served = get_status(fixture.address, &fixture.client)?;
+        if served.gateway_id != first {
+            return Err(format!(
+                "the first response served {} not {first}",
+                served.gateway_id
+            ));
+        }
+        write_private(&plan.marker, b"first-response\n")
+            .map_err(|error| format!("marker: {error}"))?;
+        await_replacement(&plan.snapshot, &plan.awaited)?;
+        let refreshed = get_status(fixture.address, &fixture.client)?;
+        if refreshed.gateway_id != plan.awaited {
+            return Err(format!(
+                "the refresh served {} not {}",
+                refreshed.gateway_id, plan.awaited
+            ));
+        }
+        let stopped = supervised.stop()?;
+        report(&fixture, &stopped)?;
+        Ok(format!(
+            "status_reader_smoke=passed mode=handoff uid={} snapshot_uid={owner} first={first} refreshed={} readiness=observed status=200 stdin=closed sigterm={stopped}",
+            plan.effective, refreshed.gateway_id,
+        ))
+    }
+
+    pub(super) fn run() -> Result<String, String> {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if args.first().is_some_and(|first| first == "--handoff") {
+            return handoff(&args[1..]);
+        }
+        let [directory, binary] = args.as_slice() else {
+            return Err(USAGE.to_owned());
+        };
+        let directory = PathBuf::from(directory);
+        let binary = PathBuf::from(binary);
+        if !directory.is_absolute() || !binary.is_absolute() {
+            return Err("absolute paths required".to_owned());
+        }
+        let effective = unprivileged()?;
+        caller_directory(&directory, effective)?;
+
+        let fixture = prepare(&directory)?;
+        let (supervised, receiver) = spawn(&fixture, &binary)?;
+        let _ready = await_ready(&fixture.stderr, &receiver)?;
+        let served = get_status(fixture.address, &fixture.client)?;
+        if served.gateway_id != "reader-smoke" {
+            return Err(format!("unexpected gateway id: {}", served.gateway_id));
+        }
+        let stopped = supervised.stop()?;
+        report(&fixture, &stopped)?;
         Ok(format!(
             "status_reader_smoke=passed uid={effective} readiness=observed status=200 gateway={} stdin=closed sigterm={stopped}",
             served.gateway_id,

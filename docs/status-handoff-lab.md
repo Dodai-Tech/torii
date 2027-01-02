@@ -100,7 +100,8 @@ Passing markers are `status_handoff_lab_identities`,
 `status_handoff_lab_least_privilege`,
 `status_handoff_lab_publisher_private`,
 `status_handoff_lab_publisher_refuses_group`,
-`status_handoff_lab_reader_mtls` and `status_handoff_lab`.
+`status_handoff_lab_reader_mtls`, `status_handoff_lab_service_handoff` and
+`status_handoff_lab`.
 
 6. **The real service under the reader identity.** The
    `status_reader_smoke` example runs as the reader UID in a directory that
@@ -112,6 +113,21 @@ Passing markers are `status_handoff_lab_identities`,
    or in a directory owned by someone else, prints one strict `key=value` marker,
    and treats any write to the service's stderr as a failure. Marker:
    `status_handoff_lab_reader_mtls`.
+
+7. **Publisher-owned snapshot, served and refreshed.** The same service runs as
+   the reader UID over a snapshot **the publisher wrote** through the descriptor
+   prototype: the file stays `0640` and owned by the publisher, the reader only
+   reads it, and the smoke refuses a snapshot its own identity owns, one that is
+   group or world writable, or one it cannot decode. The lab publishes
+   `handoff-a`, starts the smoke as the reader, and waits for the smoke's marker
+   file, which is written only after the first mutual-TLS response. Only then
+   does the publisher replace the file with `handoff-b`; a second response from
+   the **same running service** must return it, because the service re-reads the
+   snapshot once per authenticated request. Both responses must be `200` with
+   distinct gateway ids, the service must still run as the reader, and the
+   replaced file must keep `0640`. The wait for the marker and for the service
+   exit are both bounded; a service that never finishes is killed by job id.
+   Marker: `status_handoff_lab_service_handoff`.
 
 ## What it does not establish
 
@@ -139,10 +155,18 @@ Passing markers are `status_handoff_lab_identities`,
   this does not prove that a real service drains in-flight work, that a blocked
   write is interruptible, or that a supervisor enforces its own timeout. It also
   proves nothing about signalling *another* UID's process, which needs privilege.
+- **Refresh is not staleness or drain.** Phase 7 moves the served snapshot's
+  *provenance* across a UID boundary and proves one running service re-reads a
+  replaced file, but the replacement is made by the same fixture publisher in an
+  orderly rename, the observation time is chosen by the lab, and the age limit is
+  widened to 300 s for the phase. It does not measure 503 for a stale, truncated
+  or removed snapshot, a rotation under load, worker drain with a request in
+  flight, or a supervisor that enforces its own timeout. A cooperative publisher
+  is not a racing or hostile one.
 - **One response, not a service contract.** [Hosted run 53289266820](https://github.com/Dodai-Tech/torii/actions/runs/53289266820) passed phase 6. It proves that the real service
   can start under a separate unprivileged identity with stdin closed, answer one
   mutual-TLS request from one fresh snapshot, and exit cleanly on `SIGTERM`. It
-  does not test snapshot age, 503 behaviour, republish/refresh, worker drain or
+  does not test snapshot age, 503 behaviour, worker drain or
   in-flight requests, capacity limits, a stale or rotated certificate, or any
   service manager. The certificates and snapshot are fixture throwaways written
   by the same identity that serves them; the group-readable handoff is measured
