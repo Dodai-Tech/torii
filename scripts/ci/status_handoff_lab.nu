@@ -182,7 +182,7 @@ def same-mode [left: string, right: string] {
 
 # Whole milliseconds since the epoch, for fixture observation times only.
 export def now-ms [] {
-    (date now | into int) / 1_000_000
+    ((date now | into int) / 1_000_000) | into int
 }
 
 def run-lab [fixture: string, torii: string, status: string, smoke: string] {

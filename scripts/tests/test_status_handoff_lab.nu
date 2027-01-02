@@ -148,6 +148,8 @@ def "test handoff lab: the stale margin exceeds the age the smoke advertises" []
     # `now-ms` must be epoch *milliseconds*: seconds or nanoseconds would still
     # look "old" to the service and hide the unit mistake instead of failing.
     let now = (now-ms)
+    assert equal ($now | describe) 'int'
+    assert (((($now - $STALE_MARGIN_MS) | into string) =~ '^\d+$')) 'fixture expects decimal integer milliseconds'
     assert ($now > 1_700_000_000_000) $"now-ms returned ($now), which is not epoch milliseconds"
     assert ($now < 4_000_000_000_000) $"now-ms returned ($now), which is not epoch milliseconds"
     # The refused observation must be older than the age the smoke advertises,
