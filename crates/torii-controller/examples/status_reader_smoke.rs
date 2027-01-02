@@ -1,0 +1,420 @@
+//! Disposable-lab smoke: the real status service under a reader identity.
+//!
+//! Run as an unprivileged identity. This example generates fixture-only
+//! certificates, writes one fresh snapshot and a config into a directory the
+//! caller already owns, spawns `torii-status --sigterm` as its immediate child
+//! with stdin closed, waits for the bounded readiness line, performs exactly one
+//! mutual-TLS `GET /v1/status`, then signals that recorded child and reaps it.
+//!
+//! It exists to measure process supervision and mTLS shape, not to authorize a
+//! deployment: the certificates are throwaway, the snapshot is written by the
+//! same identity that serves it, and nothing here installs, enables or
+//! recommends a service.
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(line) => {
+            println!("{line}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("status_reader_smoke=failed error={error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("status_reader_smoke=skipped platform=not-linux");
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use prost::Message;
+    use rcgen::{
+        BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose,
+    };
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+    use torii_protocol::v1::GatewayStatus;
+
+    const READY: Duration = Duration::from_secs(15);
+    const EXCHANGE: Duration = Duration::from_secs(10);
+    const EXIT: Duration = Duration::from_secs(15);
+    const MAX_RESPONSE: usize = 64 * 1024;
+
+    struct Authority {
+        cert: Certificate,
+        issuer: Issuer<'static, KeyPair>,
+    }
+
+    fn authority() -> Authority {
+        let mut params = CertificateParams::new(Vec::new()).expect("CA parameters");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let key = KeyPair::generate().expect("CA key");
+        let cert = params.self_signed(&key).expect("CA cert");
+        Authority {
+            cert,
+            issuer: Issuer::new(params, key),
+        }
+    }
+
+    fn leaf(
+        ca: &Authority,
+        usage: ExtendedKeyUsagePurpose,
+    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let mut params =
+            CertificateParams::new(vec!["localhost".to_owned()]).expect("leaf parameters");
+        params.extended_key_usages = vec![usage];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let key = KeyPair::generate().expect("leaf key");
+        let cert = params.signed_by(&key, &ca.issuer).expect("signed leaf");
+        (
+            cert.der().clone(),
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+    }
+
+    /// Effective identity from `/proc`, so the lab can prove it is not root.
+    fn effective_uid() -> io::Result<u32> {
+        let text = std::fs::read_to_string("/proc/self/status")?;
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Uid:"))
+            .ok_or_else(|| io::Error::other("no Uid line in /proc/self/status"))?;
+        let effective = line
+            .split_whitespace()
+            .nth(2)
+            .ok_or_else(|| io::Error::other("no effective uid field"))?;
+        effective
+            .parse()
+            .map_err(|_| io::Error::other("unparsable effective uid"))
+    }
+
+    /// TOML basic string; the config only ever holds absolute fixture paths.
+    fn quote(value: &str) -> String {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('"');
+        for character in value.chars() {
+            match character {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+
+    struct Supervised {
+        child: Child,
+    }
+
+    impl Supervised {
+        /// Bounded SIGTERM, then one SIGKILL escalation, then reaping.
+        fn stop(mut self) -> Result<String, String> {
+            let pid = self.child.id();
+            let killed = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(
+                    i32::try_from(pid).map_err(|_| "pid out of range".to_owned())?,
+                ),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+            if let Err(error) = killed {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return Err(format!("cannot signal the recorded child: {error}"));
+            }
+            match wait_until(&mut self.child, Instant::now() + EXIT) {
+                Ok(Some(status)) => Ok(if status.success() {
+                    "clean".to_owned()
+                } else {
+                    format!("exit={status}")
+                }),
+                Ok(None) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    Err("the child did not exit after SIGTERM".to_owned())
+                }
+                Err(error) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    impl Drop for Supervised {
+        fn drop(&mut self) {
+            // Only ever the child this process spawned itself.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn wait_until(
+        child: &mut Child,
+        deadline: Instant,
+    ) -> Result<Option<std::process::ExitStatus>, String> {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(Some(status)),
+                Ok(None) if Instant::now() >= deadline => return Ok(None),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(error) => return Err(format!("cannot poll the child: {error}")),
+            }
+        }
+    }
+
+    fn free_loopback_port() -> io::Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        Ok(port)
+    }
+
+    fn get_status(address: SocketAddr, config: &ClientConfig) -> Result<GatewayStatus, String> {
+        let socket = TcpStream::connect(address).map_err(|error| format!("connect: {error}"))?;
+        socket
+            .set_read_timeout(Some(EXCHANGE))
+            .map_err(|error| format!("read timeout: {error}"))?;
+        socket
+            .set_write_timeout(Some(EXCHANGE))
+            .map_err(|error| format!("write timeout: {error}"))?;
+        let client = ClientConnection::new(
+            std::sync::Arc::new(config.clone()),
+            ServerName::try_from("localhost").map_err(|error| format!("server name: {error}"))?,
+        )
+        .map_err(|error| format!("tls client: {error}"))?;
+        let mut tls = StreamOwned::new(client, socket);
+        tls.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .map_err(|error| format!("request: {error}"))?;
+        let mut response = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    response.extend_from_slice(&chunk[..read]);
+                    if response.len() > MAX_RESPONSE {
+                        return Err("response exceeds the bound".to_owned());
+                    }
+                    if let Some(body) = body_start(&response) {
+                        // One bounded response: stop once the body parses.
+                        if GatewayStatus::decode(&response[body..]).is_ok() {
+                            break;
+                        }
+                    }
+                }
+                Err(error) => return Err(format!("read: {error}")),
+            }
+        }
+        let body = body_start(&response).ok_or("no header terminator in the response")?;
+        let headers = std::str::from_utf8(&response[..body]).map_err(|_| "non-UTF-8 headers")?;
+        if !headers.starts_with("HTTP/1.1 200 OK\r\n") {
+            return Err(format!(
+                "status line: {}",
+                headers.lines().next().unwrap_or("empty")
+            ));
+        }
+        GatewayStatus::decode(&response[body..]).map_err(|error| format!("protobuf: {error}"))
+    }
+
+    fn body_start(response: &[u8]) -> Option<usize> {
+        response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|at| at + 4)
+    }
+
+    struct Fixture {
+        address: SocketAddr,
+        config: PathBuf,
+        stderr: PathBuf,
+        client: ClientConfig,
+    }
+
+    /// Fixture certificates, one fresh snapshot and the service config.
+    fn prepare(directory: &Path) -> Result<Fixture, String> {
+        let ca = authority();
+        let (server_cert, server_key) = leaf(&ca, ExtendedKeyUsagePurpose::ServerAuth);
+        let (client_cert, client_key) = leaf(&ca, ExtendedKeyUsagePurpose::ClientAuth);
+        let server_cert_path = directory.join("server.der");
+        let server_key_path = directory.join("server-key.der");
+        let client_ca_path = directory.join("client-ca.der");
+        write_private(&server_cert_path, server_cert.as_ref())
+            .map_err(|error| format!("server cert: {error}"))?;
+        write_private(&server_key_path, server_key.secret_der())
+            .map_err(|error| format!("server key: {error}"))?;
+        write_private(&client_ca_path, ca.cert.der()).map_err(|error| format!("ca: {error}"))?;
+
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| format!("clock: {error}"))?
+                .as_millis(),
+        )
+        .map_err(|_| "clock out of range".to_owned())?;
+        let status = GatewayStatus {
+            gateway_id: "reader-smoke".into(),
+            observed_at_unix_ms: Some(now_ms),
+            ..Default::default()
+        };
+        let snapshot_path = directory.join("snapshot.pb");
+        write_private(&snapshot_path, &status.encode_to_vec())
+            .map_err(|error| format!("snapshot: {error}"))?;
+
+        let port = free_loopback_port().map_err(|error| format!("port: {error}"))?;
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let config = directory.join("status.toml");
+        let text = format!(
+            "listen = {}\nmax_workers = 2\nserver_cert_der = {}\nserver_key_pkcs8_der = {}\nclient_ca_der = [{}]\nsnapshot_protobuf = {}\nsnapshot_max_age_secs = 60\n",
+            quote(&address.to_string()),
+            quote(&server_cert_path.to_string_lossy()),
+            quote(&server_key_path.to_string_lossy()),
+            quote(&client_ca_path.to_string_lossy()),
+            quote(&snapshot_path.to_string_lossy()),
+        );
+        write_private(&config, text.as_bytes()).map_err(|error| format!("config: {error}"))?;
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(ca.cert.der().clone())
+            .map_err(|error| format!("root: {error}"))?;
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| format!("versions: {error}"))?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![client_cert], client_key)
+            .map_err(|error| format!("client auth: {error}"))?;
+        Ok(Fixture {
+            address,
+            config,
+            stderr: directory.join("status.stderr"),
+            client,
+        })
+    }
+
+    fn spawn(
+        fixture: &Fixture,
+        binary: &Path,
+    ) -> Result<(Supervised, mpsc::Receiver<String>), String> {
+        let stderr = std::fs::File::create(&fixture.stderr)
+            .map_err(|error| format!("stderr file: {error}"))?;
+        let mut child = Command::new(binary)
+            .arg("--sigterm")
+            .arg(&fixture.config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .map_err(|error| format!("spawn: {error}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "no stdout pipe".to_owned())?;
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((Supervised { child }, receiver))
+    }
+
+    fn await_ready(stderr: &Path, receiver: &mpsc::Receiver<String>) -> Result<String, String> {
+        let deadline = Instant::now() + READY;
+        loop {
+            match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) if line.contains("listening on") => return Ok(line),
+                Ok(_) => {}
+                Err(_) => {
+                    let diagnostics = std::fs::read_to_string(stderr).unwrap_or_default();
+                    return Err(format!(
+                        "no readiness line within the bound; stderr: {}",
+                        diagnostics.trim()
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(super) fn run() -> Result<String, String> {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let [directory, binary] = args.as_slice() else {
+            return Err("usage: status_reader_smoke ABSOLUTE_DIR ABSOLUTE_TORII_STATUS".to_owned());
+        };
+        let directory = PathBuf::from(directory);
+        let binary = PathBuf::from(binary);
+        if !directory.is_absolute() || !binary.is_absolute() {
+            return Err("absolute paths required".to_owned());
+        }
+        let metadata = std::fs::metadata(&directory).map_err(|error| format!("dir: {error}"))?;
+        if !metadata.is_dir() {
+            return Err("the directory argument is not a directory".to_owned());
+        }
+        let effective = effective_uid().map_err(|error| format!("uid: {error}"))?;
+        if effective == 0 {
+            return Err("this smoke must run as an unprivileged identity".to_owned());
+        }
+        if u64::from(effective) != u64::from(metadata.uid()) {
+            return Err("the directory is not owned by the calling identity".to_owned());
+        }
+
+        let fixture = prepare(&directory)?;
+        let (supervised, receiver) = spawn(&fixture, &binary)?;
+        let _ready = await_ready(&fixture.stderr, &receiver)?;
+        let served = get_status(fixture.address, &fixture.client)?;
+        if served.gateway_id != "reader-smoke" {
+            return Err(format!("unexpected gateway id: {}", served.gateway_id));
+        }
+        let stopped = supervised.stop()?;
+        if stopped != "clean" {
+            return Err(format!("the service did not stop cleanly: {stopped}"));
+        }
+        let diagnostics = std::fs::read_to_string(&fixture.stderr).unwrap_or_default();
+        if !diagnostics.trim().is_empty() {
+            return Err(format!(
+                "the service wrote to stderr: {}",
+                diagnostics.trim()
+            ));
+        }
+        Ok(format!(
+            "status_reader_smoke=passed uid={effective} readiness=observed status=200 gateway={} stdin=closed sigterm={stopped}",
+            served.gateway_id,
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run() -> Result<String, String> {
+    linux::run()
+}

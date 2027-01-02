@@ -99,7 +99,19 @@ Passing markers are `status_handoff_lab_identities`,
 `status_handoff_lab_case_<name>`, `status_handoff_lab_matrix`,
 `status_handoff_lab_least_privilege`,
 `status_handoff_lab_publisher_private`,
-`status_handoff_lab_publisher_refuses_group` and `status_handoff_lab`.
+`status_handoff_lab_publisher_refuses_group`,
+`status_handoff_lab_reader_mtls` and `status_handoff_lab`.
+
+6. **The real service under the reader identity.** The
+   `status_reader_smoke` example runs as the reader UID in a directory that
+   identity owns. It generates throwaway fixture certificates, writes one fresh
+   snapshot and a config, spawns `torii-status --sigterm` with stdin closed, waits
+   for the bounded `listening on` readiness line, performs exactly one mutual-TLS
+   `GET /v1/status`, requires the fixture gateway id, then `SIGTERM`s only the
+   child it spawned and requires a clean exit. The example refuses to run as root
+   or in a directory owned by someone else, prints one strict `key=value` marker,
+   and treats any write to the service's stderr as a failure. Marker:
+   `status_handoff_lab_reader_mtls`.
 
 ## What it does not establish
 
@@ -127,9 +139,15 @@ Passing markers are `status_handoff_lab_identities`,
   this does not prove that a real service drains in-flight work, that a blocked
   write is interruptible, or that a supervisor enforces its own timeout. It also
   proves nothing about signalling *another* UID's process, which needs privilege.
-- **No service manager, refresh, or freshness.** Nothing here starts
-  `torii-status`, exercises `--sigterm`, staleness, or 503 behaviour; those are
-  separate slices. The service-under-reader experiment was reverted from `main`.
+- **One response, not a service contract.** Phase 6 proves that the real service
+  can start under a separate unprivileged identity with stdin closed, answer one
+  mutual-TLS request from one fresh snapshot, and exit cleanly on `SIGTERM`. It
+  does not test snapshot age, 503 behaviour, republish/refresh, worker drain or
+  in-flight requests, capacity limits, a stale or rotated certificate, or any
+  service manager. The certificates and snapshot are fixture throwaways written
+  by the same identity that serves them; the group-readable handoff is measured
+  by the earlier phases, not by this one. An earlier service-under-reader attempt
+  was reverted from `main`.
   Hosted attempts failed during [certificate setup](https://github.com/Dodai-Tech/torii/actions/runs/53271365274),
   [identity cleanup](https://github.com/Dodai-Tech/torii/actions/runs/53271601728),
   and [signal/error handling](https://github.com/Dodai-Tech/torii/actions/runs/53271791960).

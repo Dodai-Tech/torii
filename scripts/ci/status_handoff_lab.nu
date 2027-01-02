@@ -131,6 +131,30 @@ export def parse-report [text: string] {
     {op: ($op | str substring 3..), denied: ($outcome == 'denied'), fields: $fields}
 }
 
+# The reader-identity service smoke prints one line of `key=value` fields after
+# a fixed outcome token. Every field is a single token, so a free-form message
+# cannot hide a missing or duplicated field.
+export def parse-smoke [text: string] {
+    let lines = ($text | str trim | lines)
+    if ($lines | length) != 1 { error make {msg: "expected exactly one smoke line"} }
+    let tokens = ($lines.0 | split row ' ')
+    if ($tokens | first) not-in ['status_reader_smoke=passed' 'status_reader_smoke=failed'] {
+        error make {msg: $"unexpected smoke prefix: ($lines.0)"}
+    }
+    mut fields = {}
+    for token in ($tokens | skip 1) {
+        let parts = ($token | split row '=')
+        if ($parts | length) != 2 or ($parts | get 0 | str trim | is-empty) or ($parts | get 1 | str trim | is-empty) {
+            error make {msg: $"unexpected smoke field: ($token)"}
+        }
+        if ($parts | get 0) in ($fields | columns) {
+            error make {msg: $"duplicate smoke field: ($parts | get 0)"}
+        }
+        $fields = ($fields | insert ($parts | get 0) ($parts | get 1))
+    }
+    {passed: (($tokens | first) == 'status_reader_smoke=passed'), fields: $fields}
+}
+
 # Exactly one runnable case may be group-readable without write or world
 # access; the lab refuses a matrix that recommends a broadening.
 export def accepted-cases [] {
@@ -150,7 +174,7 @@ def same-mode [left: string, right: string] {
     (octal-mode $left) == (octal-mode $right)
 }
 
-def run-lab [fixture: string, torii: string] {
+def run-lab [fixture: string, torii: string, status: string, smoke: string] {
     let scratch = ((checked [mktemp -d /tmp/torii-handoff.XXXXXXXX]).stdout | str trim)
     require (($scratch | path exists) and ($scratch | path type) == 'dir') "unexpected scratch directory"
     # A private temporary directory is not traversable by the fixture users.
@@ -380,6 +404,28 @@ def run-lab [fixture: string, torii: string] {
             print 'status_handoff_lab_descriptor_acl=passed'
         }
 
+        # The real service under the reader identity. The example generates
+        # fixture-only certificates, writes a fresh snapshot and a config into
+        # the directory the reader owns, spawns `torii-status --sigterm` as its
+        # immediate child with stdin closed, waits for a bounded readiness line,
+        # performs exactly one mutual-TLS GET, then SIGTERMs and reaps only that
+        # recorded child. No service manager, unit or host change is involved.
+        let served = ($scratch | path join served)
+        checked [mkdir $served] | ignore
+        checked [chown $"($names.reader):($reader_primary)" $served] | ignore
+        checked [chmod '0700' $served] | ignore
+        let smoke_result = (as-user $names.reader [ $smoke $served $status ])
+        require ($smoke_result.code == 0) $"the reader-identity service smoke failed: ($smoke_result.stderr)"
+        let smoke_report = (parse-smoke ($smoke_result.stdout | lines | last))
+        require ($smoke_report.passed) $"the smoke reported no success: ($smoke_result.stdout)"
+        for expected in [readiness=observed status=200 stdin=closed sigterm=clean] {
+            let pair = ($expected | split row '=')
+            require (($smoke_report.fields | get -o ($pair | get 0)) == ($pair | get 1)) $"the service smoke reported ($expected) as ($smoke_report.fields | get -o ($pair | get 0))"
+        }
+        require (($smoke_report.fields | get -o gateway) == 'reader-smoke') "the served snapshot is not the fresh fixture snapshot"
+        require (($smoke_report.fields | get -o uid) != '0') "the service ran as root"
+        print 'status_handoff_lab_reader_mtls=passed'
+
         # Negative: the unchanged publisher, whose contract requires privacy.
         let private = ($scratch | path join publisher-private)
         checked [mkdir $private] | ignore
@@ -428,14 +474,14 @@ def run-lab [fixture: string, torii: string] {
     print 'status_handoff_lab=passed'
 }
 
-def main [--inside, --fixture: string, --torii: string] {
+def main [--inside, --fixture: string, --torii: string, --status: string, --smoke: string] {
     require (($nu.os-info.name == 'linux') and ($env.GITHUB_ACTIONS? == 'true') and ($env.RUNNER_ENVIRONMENT? == 'github-hosted') and ($env.GITHUB_EVENT_NAME? == 'workflow_dispatch')) 'requires a manually dispatched disposable GitHub Linux VM'
     let root = ($env.CURRENT_FILE | path dirname | path join .. .. | path expand)
     cd $root
     if $inside {
         require ((^id -u | str trim) == '0') 'requires root inside disposable VM'
-        require ($fixture != null and $torii != null) 'requires prebuilt fixture and publisher binaries'
-        run-lab $fixture $torii
+        require ($fixture != null and $torii != null and $status != null and $smoke != null) 'requires prebuilt fixture, publisher, service and smoke binaries'
+        run-lab $fixture $torii $status $smoke
     } else {
         # Builds and unit tests only: no user, group, UID or permission is
         # touched here. The module tests are Linux-only, so this is where they
@@ -446,13 +492,19 @@ def main [--inside, --fixture: string, --torii: string] {
         # instead of being cross-compiled elsewhere.
         ^cargo test --locked -p torii --example status_handoff_fixture -- --nocapture
         ^cargo build --locked -p torii --example status_handoff_fixture --bin torii
+        # The reader-identity service smoke and the real service it spawns.
+        ^cargo build --locked -p torii-controller --example status_reader_smoke --bin torii-status
         # setfacl measures the ACL refusal; without it the lab says so instead.
         ^sudo -n apt-get update -qq
         ^sudo -n apt-get install -y -qq acl
         require ((^which runuser | complete).exit_code == 0) 'runuser is required on the disposable runner'
         let fixture = ($root | path join target debug examples status_handoff_fixture)
         let torii = ($root | path join target debug torii)
-        require (($fixture | path exists) and ($torii | path exists)) 'the fixture or publisher binary is missing'
-        ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --fixture $fixture --torii $torii
+        let status = ($root | path join target debug torii-status)
+        let smoke = ($root | path join target debug examples status_reader_smoke)
+        for path in [$fixture $torii $status $smoke] {
+            require ($path | path exists) $"($path) is missing"
+        }
+        ^sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME $nu.current-exe $env.CURRENT_FILE --inside --fixture $fixture --torii $torii --status $status --smoke $smoke
     }
 }

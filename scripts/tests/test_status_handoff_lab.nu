@@ -5,7 +5,7 @@
 # creates a user, a group or a permission.
 use std/assert
 use runner.nu *
-use ../ci/status_handoff_lab.nu [accepted-cases access cases compose-failure describe-error octal-mode parse-report]
+use ../ci/status_handoff_lab.nu [accepted-cases access cases compose-failure describe-error octal-mode parse-report parse-smoke]
 
 def "test handoff lab: a reader needs directory search and file read" [] {
     assert equal (access "750" "640") {group_read: true, other_read: false, write: false}
@@ -120,6 +120,28 @@ def "test handoff lab: failures stay printable and keep the primary reason" [] {
     assert (not ($cleanup_only | str starts-with ";")) $"a blank primary left a separator: ($cleanup_only)"
     # A clean run composes text rather than an empty string.
     assert ((compose-failure '' []) | str trim | is-not-empty) "a clean run produced no text"
+}
+
+def "test handoff lab: the service smoke report is parsed strictly" [] {
+    let parsed = (parse-smoke 'status_reader_smoke=passed uid=60002 readiness=observed status=200 gateway=reader-smoke stdin=closed sigterm=clean')
+    assert $parsed.passed "a passing marker was read as a failure"
+    assert equal ($parsed.fields | get uid) "60002"
+    assert equal ($parsed.fields | get sigterm) "clean"
+    assert equal ($parsed.fields | get gateway) "reader-smoke"
+    assert (not (parse-smoke 'status_reader_smoke=failed error=denied').passed) "a failure marker was read as passing"
+    # A marker without its outcome token, with a spaced value, or with a
+    # duplicated field must stop the lab rather than be half-read.
+    for bad in [
+        'uid=60002 status=200'
+        'status_reader_smoke=passed uid=60002 status=200 exit=1 2'
+        'status_reader_smoke=passed uid=60002 uid=0'
+        'status_reader_smoke=passed uid='
+    ] {
+        let refused = (try { parse-smoke $bad } catch {|err| $err })
+        # An error record carries `msg`; a successful parse record does not, so
+        # this fails if the parser ever half-reads one of these lines.
+        assert (($refused | get -o msg) != null) $"the smoke parser accepted ($bad)"
+    }
 }
 
 def main [] { run-tests }
