@@ -451,7 +451,14 @@ def run-lab [fixture: string, torii: string, status: string] {
             if ($served.status | str contains ' 200') { $listening = true; break }
             sleep 100ms
         }
-        require $listening $"the reader-UID service never served a valid snapshot: ($served.status) ($status_log | path exists | and { open --raw $status_log })"
+        if not $listening {
+            let tail = if ($status_log | path exists) {
+                (open --raw $status_log | str substring 0..600)
+            } else {
+                'the service wrote no log'
+            }
+            error make {msg: $"the reader-UID service never served a valid snapshot: ($served.status); ($tail)"}
+        }
         require (($served.body | str length) > 0) 'the served snapshot body is empty'
         print 'status_handoff_lab_service_start=passed'
 
@@ -492,6 +499,13 @@ def run-lab [fixture: string, torii: string, status: string] {
     } catch {|err| {ok: false, error: $err.msg} })
 
     mut failures = []
+    # A spawned service still holds the reader UID: kill only these fixtures'
+    # processes before deleting the identities the lab created.
+    for id in [$UID_PUBLISHER $UID_READER $UID_OUTSIDER] {
+        let killed = (probe [pkill -KILL -u ($id | into string)])
+        # 1 means no such process remained, which is the ordinary case.
+        if $killed.code not-in [0 1] { $failures = ($failures | append $"cannot kill processes of uid ($id): ($killed.stderr)") }
+    }
     for user in ($created_users | reverse) {
         let removed = (probe [userdel ($user)])
         if $removed.code != 0 { $failures = ($failures | append $"cannot delete user ($user): ($removed.stderr)") }
