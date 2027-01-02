@@ -427,7 +427,7 @@ def run-lab [fixture: string, torii: string, status: string, smoke: string] {
             require (($smoke_report.fields | get -o ($pair | get 0)) == ($pair | get 1)) $"the service smoke reported ($expected) as ($smoke_report.fields | get -o ($pair | get 0))"
         }
         require (($smoke_report.fields | get -o gateway) == 'reader-smoke') "the served snapshot is not the fresh fixture snapshot"
-        let reader_uid = (checked [id -u $names.reader] | str trim)
+        let reader_uid = ((checked [id -u $names.reader]).stdout | str trim)
         require (($smoke_report.fields | get -o uid) == $reader_uid and $reader_uid != '0') "the service did not run as the configured reader"
         print 'status_handoff_lab_reader_mtls=passed'
 
