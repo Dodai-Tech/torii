@@ -17,6 +17,10 @@ pub mod inspection;
 /// Offline lifecycle plans for catalog-backed app proposals.
 pub mod lifecycle;
 
+/// Read-only presentation of independent audit and operation findings.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod report;
+
 use std::fmt;
 
 use serde::Serialize;
