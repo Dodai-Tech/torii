@@ -180,7 +180,7 @@ Passing markers are `status_handoff_lab_identities`,
   limits below, which still exclude a rotation under load, worker drain with a
   request in flight, and a supervisor that enforces its own timeout. A cooperative
   publisher is not a racing or hostile one.
-- **A refused stale snapshot is not a drain test.** Phase 8 shows `503` with an
+- **A refused stale snapshot is not a drain test.** [Hosted run 53304087913](https://github.com/Dodai-Tech/torii/actions/runs/53304087913) passed `status_handoff_lab_service_stale`. Phase 8 shows `503` with an
   empty body for one aged-out snapshot and recovery on the next fresh one, from
   the same process. It does not test a removed, truncated or unreadable file, a
   request in flight during the replacement, capacity or worker limits, or a
