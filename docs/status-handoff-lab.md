@@ -127,7 +127,9 @@ Passing markers are `status_handoff_lab_identities`,
    distinct gateway ids, the service must still run as the reader, and the
    replaced file must keep `0640`. The wait for the marker and for the service
    exit are both bounded; a service that never finishes is killed by job id.
-   Marker: `status_handoff_lab_service_handoff`.
+   [Hosted run 53292438542](https://github.com/Dodai-Tech/torii/actions/runs/53292438542)
+   passed `status_handoff_lab_service_handoff`: the same non-root reader service
+   returned both publisher-owned snapshots over loopback mTLS, in order.
 
 ## What it does not establish
 
