@@ -121,7 +121,7 @@ Passing markers are `status_handoff_lab_identities`,
 - **Group membership is itself a broadening.** The reader's supplementary group
   would also read any other file created with that group and mode; the lab shows
   the mechanism, not a minimal privilege set for a real deployment.
-- **Supervision here is inert.** The children are this fixture, not
+- **Supervision here is inert.** [Hosted run 53278501001](https://github.com/Dodai-Tech/torii/actions/runs/53278501001) passed `status_handoff_lab_supervision` and the Linux checks for changed identity and bounded readiness/reaping. The children are this fixture, not
   `torii-status`: no TLS, no listener, no drain, no worker thread and no service
   manager are involved. `SIGTERM` is observed through the default disposition, so
   this does not prove that a real service drains in-flight work, that a blocked
