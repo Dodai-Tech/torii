@@ -41,6 +41,11 @@ which fails on the first problem and prints `console_linux=passed` at the end:
    stable Rust because the tool itself requires a newer compiler than the Console.
    The Console build and tests still use Rust 1.90.
 
+The gate emits `console_snapshot_fixture=passed` only if the locked suite
+reports successful execution of the startup argument parser, bounded local file
+reader, and historical provenance widget-tree tests. These are separate fixture
+checks, not an end-to-end desktop launch or visual inspection.
+
 Run it locally with `nu scripts/ci/console_linux.nu` (add `--skip-deny` if
 `cargo-deny` is not installed). `just test-console` runs only step 3. A local run
 uses whichever toolchain is the default; the hosted job is what pins 1.90.
