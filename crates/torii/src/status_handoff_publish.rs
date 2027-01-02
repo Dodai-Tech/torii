@@ -130,7 +130,8 @@ impl Publisher {
     ///
     /// The temporary file is created with [`FILE_MODE`] at creation time, so no
     /// readable window exists with a broader mode, and it is renamed over
-    /// `name` in the same directory. A failure before the rename removes the
+    /// `name` in the same directory. Group readers must open only `name`; a
+    /// reader that opens temporary entries may see incomplete bytes. A failure before the rename removes the
     /// temporary file and leaves any previous snapshot in place. A failure after
     /// a successful rename can leave the new file visible even though this
     /// returns an error; that uncertainty is not a claim of durability.
@@ -173,19 +174,16 @@ impl Publisher {
         check_no_xattrs(&file)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
+        let staged = rustix::fs::fstat(&file)?;
         rustix::fs::renameat(&self.directory, temporary.as_str(), &self.directory, name)?;
         guard.committed = true;
         rustix::fs::fsync(&self.directory)?;
-        // Report what a reader will actually see, not what was intended.
-        let published = rustix::fs::openat(
-            &self.directory,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        let file = File::from(published);
-        check_file(&stat_of(&file)?, self.expected, Some(size))?;
+        // Observe the destination without opening an unexpected device or pipe.
+        let published = rustix::fs::statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (staged.st_dev, staged.st_ino) != (published.st_dev, published.st_ino) {
+            return Err(io::Error::other("snapshot entry changed after replacement"));
+        }
+        check_file(&Fields::of(&published), self.expected, Some(size))?;
         check_no_xattrs(&file)?;
         Ok(Report { bytes: bytes.len() })
     }

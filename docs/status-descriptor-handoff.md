@@ -29,8 +29,10 @@ creation** (no readable window with a broader mode, and no `chmod` or `chown`
 anywhere in the path); verifies the new file is a singly linked regular file with
 exactly the asserted owner, group and mode and no extended attributes; writes and
 syncs it; renames it over the destination **inside the same directory
-descriptor**; syncs the directory; then re-opens the destination with `O_NOFOLLOW`
-and verifies the same properties plus the exact size before reporting success.
+descriptor**; syncs the directory; then verifies the destination's metadata without
+following symlinks and compares its device and inode with the still-open staged
+file. The configured destination name is the only reader interface: temporary
+entries are group-readable during staging and may contain incomplete bytes.
 A failure before the rename unlinks the temporary file and leaves the previous
 snapshot in place. A failure after a successful rename can leave the new file
 visible even though the call returned an error: that is reported uncertainty, not
