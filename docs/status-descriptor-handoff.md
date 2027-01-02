@@ -38,6 +38,8 @@ snapshot in place. A failure after a successful rename can leave the new file
 visible even though the call returned an error: that is reported uncertainty, not
 a durability claim.
 
+[Hosted Linux run 53242401438](https://github.com/Dodai-Tech/torii/actions/runs/53242401438) passed the descriptor handoff, inode replacement with retained reader access, and refusal checks for directory mode, identity, restrictive umask, final symlink, and an actual ACL. This is disposable lab evidence, not a deployed service or a crash-durability test.
+
 Refusals are deliberate and fail closed:
 
 | Condition | Result |
