@@ -2,11 +2,14 @@
 //!
 //! `publish-private` calls the unchanged [`torii::status_publish::publish`], so
 //! the lab observes the current private-directory contract. `publish-handoff`
-//! models a *proposed* group-readable replacement: it creates a new temporary
-//! file with an explicit mode in the destination directory, syncs it, renames
-//! it over the destination and syncs the directory. `read` and `probe-write`
-//! measure what a distinct reader UID may do. Nothing here is shipped, wired to
-//! the CLI, or permission to change the publisher.
+//! models *any* proposed mode matrix: it creates a new temporary file with an
+//! explicit mode in the destination directory, syncs it, renames it over the
+//! destination and syncs the directory. `publish-handoff-descriptor` (Linux)
+//! calls the real experimental [`torii::status_handoff_publish::Publisher`],
+//! which publishes exactly one least-privilege shape from a verified directory
+//! descriptor. `read` and `probe-write` measure what a distinct reader UID may
+//! do. Nothing here is shipped, wired to the CLI, or permission to change the
+//! publisher.
 
 #[cfg(unix)]
 mod handoff {
@@ -18,6 +21,7 @@ mod handoff {
 
     const OP_PRIVATE: &str = "publish-private";
     const OP_HANDOFF: &str = "publish-handoff";
+    const OP_DESCRIPTOR: &str = "publish-handoff-descriptor";
     const OP_READ: &str = "read";
     const OP_PROBE: &str = "probe-write";
     const ID: &str = "fixture";
@@ -109,6 +113,55 @@ mod handoff {
         Ok(format!("bytes={} file_mode={file_mode:03o}", bytes.len()))
     }
 
+    /// Exercise the real descriptor-backed prototype, not a mode matrix model.
+    #[cfg(target_os = "linux")]
+    fn publish_descriptor(
+        directory: &str,
+        file: &str,
+        owner: &str,
+        group: &str,
+    ) -> Result<String, Denial> {
+        use torii::status_handoff_publish::{Expected, Publisher};
+        let op = OP_DESCRIPTOR;
+        let number = |text: &str| -> Result<u32, Denial> {
+            text.parse::<u32>()
+                .map_err(|_| invalid(op, "decimal uid and gid required"))
+        };
+        let directory = Path::new(directory);
+        let name = Path::new(file)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid(op, "absolute file path required"))?;
+        if !directory.is_absolute() || !Path::new(file).is_absolute() {
+            return deny(op, invalid(op, "absolute paths required").error);
+        }
+        let publisher = Publisher::open(
+            directory,
+            Expected {
+                owner: number(owner)?,
+                group: number(group)?,
+            },
+        )
+        .map_err(|error| Denial { op, error })?;
+        let report = publisher
+            .publish(name, &payload())
+            .map_err(|error| Denial { op, error })?;
+        Ok(format!("bytes={}", report.bytes))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn publish_descriptor(
+        _directory: &str,
+        _file: &str,
+        _owner: &str,
+        _group: &str,
+    ) -> Result<String, Denial> {
+        deny(
+            OP_DESCRIPTOR,
+            invalid(OP_DESCRIPTOR, "the descriptor prototype is Linux only").error,
+        )
+    }
+
     struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
@@ -183,13 +236,17 @@ mod handoff {
             ["publish-handoff", directory, file, requested] => {
                 Ok((OP_HANDOFF, publish_handoff(directory, file, requested)?))
             }
+            ["publish-handoff-descriptor", directory, file, owner, group] => Ok((
+                OP_DESCRIPTOR,
+                publish_descriptor(directory, file, owner, group)?,
+            )),
             ["read", file] => Ok((OP_READ, read(file)?)),
             ["probe-write", directory, file] => Ok((OP_PROBE, probe_write(directory, file)?)),
             _ => deny(
                 OP_PRIVATE,
                 invalid(
                     OP_PRIVATE,
-                    "usage: status_handoff_fixture publish-private FILE | publish-handoff DIR FILE MODE | read FILE | probe-write DIR FILE",
+                    "usage: status_handoff_fixture publish-private FILE | publish-handoff DIR FILE MODE | publish-handoff-descriptor DIR FILE UID GID | read FILE | probe-write DIR FILE",
                 )
                 .error,
             ),

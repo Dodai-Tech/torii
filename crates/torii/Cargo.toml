@@ -29,6 +29,10 @@ torii-protocol.workspace = true
 torii-apps.workspace = true
 prost.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Descriptor-relative publication for the experimental status handoff.
+rustix.workspace = true
+
 [dev-dependencies]
 serde_json.workspace = true
 protoc-bin-vendored.workspace = true

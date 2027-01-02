@@ -10,5 +10,8 @@ pub mod dns_lease_preview;
 pub mod status;
 /// Offline status snapshot handoff comparison.
 pub mod status_handoff;
+/// Experimental descriptor-backed group-readable snapshot publication.
+#[cfg(target_os = "linux")]
+pub mod status_handoff_publish;
 #[cfg(unix)]
 pub mod status_publish;

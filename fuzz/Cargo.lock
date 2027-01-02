@@ -688,6 +688,7 @@ name = "torii"
 version = "0.1.0"
 dependencies = [
  "prost",
+ "rustix",
  "torii-apps",
  "torii-config",
  "torii-dhcp",

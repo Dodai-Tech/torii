@@ -222,6 +222,112 @@ def run-lab [fixture: string, torii: string] {
         require ($after.stdout == $before.stdout) "the snapshot changed after the reader probes"
         print 'status_handoff_lab_least_privilege=passed'
 
+        # The real descriptor-backed prototype, not the mode-matrix model: it
+        # publishes exactly one shape (directory 0750, file 0640) from a
+        # verified descriptor and never calls chmod or chown.
+        let reader_primary = ((checked [id -g $names.reader]).stdout | str trim)
+        let publish_descriptor = {|directory: string, file: string|
+            as-user $names.publisher [ $fixture_path publish-handoff-descriptor $directory $file ($UID_PUBLISHER | into string) ($GID_HANDOFF | into string) ]
+        }
+        let descriptor = ($scratch | path join descriptor)
+        checked [mkdir $descriptor] | ignore
+        checked [chown $"($names.publisher):($names.group)" $descriptor] | ignore
+        checked [chmod '0750' $descriptor] | ignore
+        let handoff_file = ($descriptor | path join $file_name)
+        let first = (do $publish_descriptor $descriptor $handoff_file)
+        require ($first.code == 0) $"the descriptor publisher failed: ($first.stderr)"
+        require (same-mode (stat-mode $descriptor) '750') 'the descriptor publisher changed the directory mode'
+        require (same-mode (stat-mode $handoff_file) '640') $"the descriptor publisher produced mode (stat-mode $handoff_file)"
+        let ownership = ((checked [stat -c '%u %g' $handoff_file]).stdout | str trim)
+        require ($ownership == $"($UID_PUBLISHER) ($GID_HANDOFF)") $"the snapshot ownership is ($ownership), not the configured identity"
+        let handed = (as-user $names.reader [ $fixture_path read $handoff_file ])
+        require ($handed.code == 0) $"the reader cannot read the descriptor handoff: ($handed.stderr)"
+        require (((parse-report $handed.stdout).fields | get -o id) == 'fixture') 'the reader decoded a different identity'
+        let outsider_handed = (as-user $names.outsider [ $fixture_path read $handoff_file ])
+        require ($outsider_handed.code != 0) 'the outsider read the descriptor handoff'
+        let descriptor_probe = (as-user $names.reader [ $fixture_path probe-write $descriptor $handoff_file ])
+        require ($descriptor_probe.code == 0) $"the reader escaped write denial: ($descriptor_probe.stderr)"
+        require ((ls -a $descriptor | length) == 1) $"the descriptor directory has leftovers: (ls -a $descriptor | get name | str join ', ')"
+        print 'status_handoff_lab_descriptor_handoff=passed'
+
+        # Access must survive the atomic replacement, not just the old inode.
+        let inode_before = ((checked [stat -c %i $handoff_file]).stdout | str trim)
+        let second = (do $publish_descriptor $descriptor $handoff_file)
+        require ($second.code == 0) $"the second publication failed: ($second.stderr)"
+        let inode_after = ((checked [stat -c %i $handoff_file]).stdout | str trim)
+        require ($inode_before != $inode_after) 'the prototype did not replace the snapshot inode'
+        require (same-mode (stat-mode $handoff_file) '640') 'the replacement mode is not 0640'
+        let reread = (as-user $names.reader [ $fixture_path read $handoff_file ])
+        require ($reread.code == 0) $"the reader lost access after the atomic replacement: ($reread.stderr)"
+        print 'status_handoff_lab_descriptor_replacement=passed'
+
+        # Refusals: the prototype must never broaden, guess or follow a link.
+        let refused_mode = ($scratch | path join descriptor-mode)
+        checked [mkdir $refused_mode] | ignore
+        checked [chown $"($names.publisher):($names.group)" $refused_mode] | ignore
+        checked [chmod '0755' $refused_mode] | ignore
+        let refused = (do $publish_descriptor $refused_mode ($refused_mode | path join $file_name))
+        require ($refused.code != 0) 'the prototype accepted a world-readable directory'
+        require (($refused.stderr | str contains 'mode must be exactly 0750')) $"the prototype refused for another reason: ($refused.stderr)"
+        require (not (($refused_mode | path join $file_name) | path exists)) 'the refused prototype still wrote a snapshot'
+        print 'status_handoff_lab_descriptor_refuses_mode=passed'
+
+        let wrong_group = ($scratch | path join descriptor-identity)
+        checked [mkdir $wrong_group] | ignore
+        checked [chown $"($names.publisher):($reader_primary)" $wrong_group] | ignore
+        checked [chmod '0750' $wrong_group] | ignore
+        let refused_identity = (do $publish_descriptor $wrong_group ($wrong_group | path join $file_name))
+        require ($refused_identity.code != 0) 'the prototype accepted a directory owned by another group'
+        require (($refused_identity.stderr | str contains 'owner or group does not match')) $"the prototype refused for another reason: ($refused_identity.stderr)"
+        require (not (($wrong_group | path join $file_name) | path exists)) 'the refused prototype still wrote a snapshot'
+        print 'status_handoff_lab_descriptor_refuses_identity=passed'
+
+        # A restrictive umask makes the created mode 0600: refuse rather than chmod.
+        let umasked_dir = ($scratch | path join descriptor-umask)
+        checked [mkdir $umasked_dir] | ignore
+        checked [chown $"($names.publisher):($names.group)" $umasked_dir] | ignore
+        checked [chmod '0750' $umasked_dir] | ignore
+        let umasked_file = ($umasked_dir | path join $file_name)
+        let umask_script = $"umask 077; exec ($fixture_path) publish-handoff-descriptor ($umasked_dir) ($umasked_file) ($UID_PUBLISHER) ($GID_HANDOFF)"
+        let umasked = (as-user $names.publisher [ sh -c $umask_script ])
+        require ($umasked.code != 0) 'the prototype accepted an umask-restricted file mode'
+        require (($umasked.stderr | str contains 'not exactly 0640')) $"the prototype refused for another reason: ($umasked.stderr)"
+        require (not ($umasked_file | path exists)) 'the refused umask case still wrote a snapshot'
+        require ((ls -a $umasked_dir | length) == 0) $"a temporary file survived the umask refusal: (ls -a $umasked_dir | get name | str join ', ')"
+        print 'status_handoff_lab_descriptor_refuses_umask=passed'
+
+        # The configured final component is opened with O_NOFOLLOW, so a symlink
+        # is a refusal and never a redirect.
+        let linked_target = ($scratch | path join descriptor-target)
+        checked [mkdir $linked_target] | ignore
+        checked [chown $"($names.publisher):($names.group)" $linked_target] | ignore
+        checked [chmod '0750' $linked_target] | ignore
+        let linked = ($scratch | path join descriptor-link)
+        checked [ln -s $linked_target $linked] | ignore
+        let followed = (do $publish_descriptor $linked ($linked_target | path join $file_name))
+        require ($followed.code != 0) 'the prototype followed a symlinked directory'
+        require (not (($linked_target | path join $file_name) | path exists)) 'the refused prototype wrote through the symlink'
+        print 'status_handoff_lab_descriptor_refuses_symlink=passed'
+
+        # An inherited ACL changes effective access, so any extended attribute
+        # is a refusal. Report honestly when the filesystem here has no ACLs.
+        let acl_dir = ($scratch | path join descriptor-acl)
+        checked [mkdir $acl_dir] | ignore
+        checked [chown $"($names.publisher):($names.group)" $acl_dir] | ignore
+        checked [chmod '0750' $acl_dir] | ignore
+        let applied = (probe [setfacl -m $"g:($GID_HANDOFF):rx" $acl_dir])
+        if $applied.code != 0 {
+            print 'status_handoff_lab_descriptor_acl=unavailable'
+        } else {
+            let entries = (checked [getfacl -p $acl_dir]).stdout
+            require ($entries | str contains $names.group) 'the ACL was not applied to the directory'
+            let refused_acl = (do $publish_descriptor $acl_dir ($acl_dir | path join $file_name))
+            require ($refused_acl.code != 0) 'the prototype ignored an ACL on the directory'
+            require (($refused_acl.stderr | str contains 'extended attributes')) $"the prototype refused for another reason: ($refused_acl.stderr)"
+            require (not (($acl_dir | path join $file_name) | path exists)) 'the refused ACL case still wrote a snapshot'
+            print 'status_handoff_lab_descriptor_acl=passed'
+        }
+
         # Negative: the unchanged publisher, whose contract requires privacy.
         let private = ($scratch | path join publisher-private)
         checked [mkdir $private] | ignore
@@ -277,8 +383,14 @@ def main [--inside, --fixture: string, --torii: string] {
         require ($fixture != null and $torii != null) 'requires prebuilt fixture and publisher binaries'
         run-lab $fixture $torii
     } else {
-        # Builds only: no user, group, UID or permission is touched here.
+        # Builds and unit tests only: no user, group, UID or permission is
+        # touched here. The module tests are Linux-only, so this is where they
+        # actually run rather than being cross-compiled.
+        ^cargo test --locked -p torii --lib status_handoff_publish -- --nocapture
         ^cargo build --locked -p torii --example status_handoff_fixture --bin torii
+        # setfacl measures the ACL refusal; without it the lab says so instead.
+        ^sudo -n apt-get update -qq
+        ^sudo -n apt-get install -y -qq acl
         require ((^which runuser | complete).exit_code == 0) 'runuser is required on the disposable runner'
         let fixture = ($root | path join target debug examples status_handoff_fixture)
         let torii = ($root | path join target debug torii)

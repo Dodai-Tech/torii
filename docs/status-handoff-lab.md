@@ -25,7 +25,11 @@ attestation and do not stop a privileged user.
 
 The fixture binary is
 [`crates/torii/examples/status_handoff_fixture.rs`](../crates/torii/examples/status_handoff_fixture.rs);
-it is an example, never shipped and never wired to the CLI.
+it is an example, never shipped and never wired to the CLI. Its
+`publish-handoff-descriptor` operation calls the real
+[descriptor-backed prototype](status-descriptor-handoff.md) rather than modelling
+a mode matrix, and the script runs that module's Linux-only unit tests before the
+privileged phase.
 
 1. **Identities.** Three fixed, otherwise unused identities are created: a
    publisher whose primary group is a shared handoff group, a reader holding that
@@ -49,7 +53,27 @@ it is an example, never shipped and never wired to the CLI.
 3. **Least privilege.** On the accepted handoff the reader reads the snapshot,
    then must fail to create a file, replace the snapshot by rename, or change its
    mode. The snapshot must still read identically afterwards.
-4. **The current publisher, unchanged.** `torii status-publish` publishes into a
+4. **The descriptor-backed prototype.** `publish-handoff-descriptor` calls the
+   real [`status_handoff_publish`](status-descriptor-handoff.md) library as the
+   publisher: it publishes `0750`/`0640` from a verified descriptor, and the lab
+   requires the directory and file modes and the numeric owner and group to be
+   exactly that, the reader to decode the snapshot, the outsider to be denied, and
+   the reader's create/replace/`chmod` attempts to fail. A second publication must
+   change the inode and the reader must still read it, which is what distinguishes
+   "the old inode was readable" from "each replacement is readable". The refusals
+   are measured too: a `0755` directory, a directory owned by another group, a
+   `0077` umask (`umask 077; exec …`, refused rather than `chmod`ed), a symlinked
+   configured path, and — only when `setfacl` really applied an ACL here — an ACL
+   on the directory. The unit tests of the module run before the privileged phase.
+   Markers: `status_handoff_lab_descriptor_handoff`,
+   `status_handoff_lab_descriptor_replacement`,
+   `status_handoff_lab_descriptor_refuses_mode`,
+   `status_handoff_lab_descriptor_refuses_identity`,
+   `status_handoff_lab_descriptor_refuses_umask`,
+   `status_handoff_lab_descriptor_refuses_symlink`, and
+   `status_handoff_lab_descriptor_acl` (`=unavailable` when this filesystem has no
+   ACL support, which is reported rather than skipped silently).
+5. **The current publisher, unchanged.** `torii status-publish` publishes into a
    private `0700` directory and reports `0600`; the separate reader is then denied
    with `PermissionDenied`. The same publisher **refuses** a `0750` directory with
    `snapshot directory must be private`. That is the negative result that matters:
@@ -64,17 +88,21 @@ Passing markers are `status_handoff_lab_identities`,
 
 ## What it does not establish
 
-- **The fixture writer is not the publisher.** It has no producer serialization,
-  no trusted-path or symlink checks of its own beyond the directory it is given,
-  no umask policy, and no durable-publication claim; a rename that succeeds says
-  nothing about power loss or a failed `sync`.
+- **The mode-matrix writer is not the publisher.** `publish-handoff` has no
+  producer serialization, no trusted-path or symlink checks of its own beyond the
+  directory it is given, no umask policy, and no durable-publication claim; a
+  rename that succeeds says nothing about power loss or a failed `sync`. Only
+  `publish-handoff-descriptor` exercises the real library, and that library is
+  itself an unshipped prototype.
 - **One host, one filesystem.** ACLs, setgid inheritance, SELinux or AppArmor
   labels, network filesystems, mount options and `nosuid` behaviour are not
   tested; no case sets a special mode bit.
-- **The umask hazard is measured only through its effect.** A restrictive umask
-  silently removes group read from each replacement (the owner-only case shows
-  the resulting denial); the lab does not change a umask and therefore never
-  proves what a specific service umask would produce.
+- **The umask hazard is measured twice.** The owner-only matrix case shows the
+  denial a restrictive umask would cause for the model writer, and the prototype
+  case runs under `umask 077` to prove the real library refuses the resulting
+  `0600` instead of `chmod`ing it. Neither proves what an arbitrary service umask
+  would produce beyond these two values, and the prototype deliberately has no
+  umask policy of its own.
 - **Group membership is itself a broadening.** The reader's supplementary group
   would also read any other file created with that group and mode; the lab shows
   the mechanism, not a minimal privilege set for a real deployment.
