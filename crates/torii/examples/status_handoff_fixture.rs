@@ -45,14 +45,10 @@ mod handoff {
         }
     }
 
-    /// A fixed observation: this lab measures access and freshness separately.
-    fn payload_at(observed_ms: u64) -> Vec<u8> {
-        use prost::Message;
-        torii::status::observed(ID.to_owned(), Some(observed_ms), &[]).encode_to_vec()
-    }
-
+    /// A fixed observation: this lab measures access, never freshness.
     fn payload() -> Vec<u8> {
-        payload_at(OBSERVED_MS)
+        use prost::Message;
+        torii::status::observed(ID.to_owned(), Some(OBSERVED_MS), &[]).encode_to_vec()
     }
 
     fn mode_of(path: &Path) -> io::Result<u32> {
@@ -124,7 +120,6 @@ mod handoff {
         file: &str,
         owner: &str,
         group: &str,
-        observed_ms: Option<u64>,
     ) -> Result<String, Denial> {
         use torii::status_handoff_publish::{Expected, Publisher};
         let op = OP_DESCRIPTOR;
@@ -149,7 +144,7 @@ mod handoff {
         )
         .map_err(|error| Denial { op, error })?;
         let report = publisher
-            .publish(name, &payload_at(observed_ms.unwrap_or(OBSERVED_MS)))
+            .publish(name, &payload())
             .map_err(|error| Denial { op, error })?;
         Ok(format!("bytes={}", report.bytes))
     }
@@ -160,7 +155,6 @@ mod handoff {
         _file: &str,
         _owner: &str,
         _group: &str,
-        _observed_ms: Option<u64>,
     ) -> Result<String, Denial> {
         deny(
             OP_DESCRIPTOR,
@@ -244,24 +238,15 @@ mod handoff {
             }
             ["publish-handoff-descriptor", directory, file, owner, group] => Ok((
                 OP_DESCRIPTOR,
-                publish_descriptor(directory, file, owner, group, None)?,
+                publish_descriptor(directory, file, owner, group)?,
             )),
-            ["publish-handoff-descriptor", directory, file, owner, group, observed] => {
-                let observed = observed
-                    .parse::<u64>()
-                    .map_err(|_| invalid(OP_DESCRIPTOR, "decimal observation time required"))?;
-                Ok((
-                    OP_DESCRIPTOR,
-                    publish_descriptor(directory, file, owner, group, Some(observed))?,
-                ))
-            }
             ["read", file] => Ok((OP_READ, read(file)?)),
             ["probe-write", directory, file] => Ok((OP_PROBE, probe_write(directory, file)?)),
             _ => deny(
                 OP_PRIVATE,
                 invalid(
                     OP_PRIVATE,
-                    "usage: status_handoff_fixture publish-private FILE | publish-handoff DIR FILE MODE | publish-handoff-descriptor DIR FILE UID GID [OBSERVED_MS] | read FILE | probe-write DIR FILE",
+                    "usage: status_handoff_fixture publish-private FILE | publish-handoff DIR FILE MODE | publish-handoff-descriptor DIR FILE UID GID | read FILE | probe-write DIR FILE",
                 )
                 .error,
             ),

@@ -73,21 +73,7 @@ privileged phase.
    `status_handoff_lab_descriptor_refuses_symlink`, and
    `status_handoff_lab_descriptor_acl` (`=unavailable` when this filesystem has no
    ACL support, which is reported rather than skipped silently).
-5. **The real service, as the reader identity.** The unchanged
-   `torii-status --sigterm` runs under the reader UID on loopback with mandatory
-   fixture mutual TLS, reading the snapshot published in phase 4. A throwaway
-   authority and its leaf certificates are minted in the VM and belong to the
-   reader inside a `0700` directory; nothing is a credential for a real endpoint.
-   Measured: a valid snapshot is served with a non-empty body; a client without a
-   certificate is not served; a snapshot whose observation is older than the
-   configured age returns `503`; republication restores `200` while the service
-   keeps running, which shows it re-reads the file instead of caching at startup;
-   and `SIGTERM` ends the process within the fixture bound. Markers:
-   `status_handoff_lab_service_start`,
-   `status_handoff_lab_service_requires_client_cert`,
-   `status_handoff_lab_service_stale`, `status_handoff_lab_service_refresh` and
-   `status_handoff_lab_service_sigterm`.
-6. **The current publisher, unchanged.** `torii status-publish` publishes into a
+5. **The current publisher, unchanged.** `torii status-publish` publishes into a
    private `0700` directory and reports `0600`; the separate reader is then denied
    with `PermissionDenied`. The same publisher **refuses** a `0750` directory with
    `snapshot directory must be private`. That is the negative result that matters:
@@ -98,8 +84,7 @@ Passing markers are `status_handoff_lab_identities`,
 `status_handoff_lab_case_<name>`, `status_handoff_lab_matrix`,
 `status_handoff_lab_least_privilege`,
 `status_handoff_lab_publisher_private`,
-`status_handoff_lab_publisher_refuses_group`, the five
-`status_handoff_lab_service_*` markers and `status_handoff_lab`.
+`status_handoff_lab_publisher_refuses_group` and `status_handoff_lab`.
 
 ## What it does not establish
 
@@ -121,12 +106,9 @@ Passing markers are `status_handoff_lab_identities`,
 - **Group membership is itself a broadening.** The reader's supplementary group
   would also read any other file created with that group and mode; the lab shows
   the mechanism, not a minimal privilege set for a real deployment.
-- **A foreground fixture, not a deployment.** Phase 5 starts `torii-status`
-  directly under `setpriv`; there is no unit, no service manager, no timeout
-  escalation, no restart, and no supervisor retaining stdin. It proves the opt-in
-  mode survives closed stdin, serves a replaced file, refuses a stale one and
-  exits on `SIGTERM` in this VM only. The certificates are disposable and grant
-  nothing on any real host.
+- **No service manager, refresh, or freshness.** Nothing here starts
+  `torii-status`, exercises `--sigterm`, staleness, or 503 behaviour; those are
+  separate slices.
 - **No noncooperating writer.** Both writers are the only writers in the lab. A
   hostile or racing process, a shared directory, and a replaced ancestor are out
   of scope, as in the publisher's own documentation.

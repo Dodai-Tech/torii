@@ -74,28 +74,3 @@ def "test handoff lab: reports are parsed strictly" [] {
 }
 
 def main [] { run-tests }
-
-def "test handoff lab: the service phase keeps TLS, staleness and SIGTERM" [] {
-    let script = (open (($env.CURRENT_FILE | path dirname | path join .. ci status_handoff_lab.nu)))
-    # The foreground service runs as the reader UID, not as root or the publisher.
-    assert ($script | str contains '^setpriv --reuid ($UID_READER | into string)')
-    assert ($script | str contains '--sigterm $status_config')
-    # Mutual TLS stays mandatory: an anonymous probe must not be served.
-    assert ($script | str contains "let anonymous = (mtls-get $port $material false)")
-    assert ($script | str contains "require (not ($anonymous.status | str contains ' 200'))")
-    # Staleness is a 503 and republication must recover, not be assumed.
-    assert ($script | str contains "require ($stale_response.status | str contains ' 503')")
-    assert ($script | str contains "require ($refreshed.status | str contains ' 200')")
-    # The lab stops the service with SIGTERM and waits for the exit.
-    assert ($script | str contains 'checked [kill -TERM $pid]')
-}
-
-def "test handoff lab: only the read path reads observation time" [] {
-    let script = (open (($env.CURRENT_FILE | path dirname | path join .. ci status_handoff_lab.nu)))
-    let uses = ($script | lines | where {|line| $line | str contains 'publish-handoff-descriptor' })
-    assert (($uses | length) >= 3)
-    # Every descriptor publication passes the observed time explicitly, so a
-    # stale case is a published stale snapshot rather than a rewritten file.
-    let stale = ($script | str contains 'publish_at ($now_ms - 3_600_000)')
-    assert $stale
-}
