@@ -25,9 +25,6 @@ def run_step [label: string, cmd: closure]: nothing -> bool {
     print $"(ansi cyan)▶(ansi reset) ($label)"
     let r = (do $cmd | complete)
     if $r.exit_code == 0 {
-        if ($r.stdout | lines | any {|line| $line == "console_snapshot_fixture=passed" }) {
-            print "console_snapshot_fixture=passed"
-        }
         print $"(ansi green)  ✔ ok(ansi reset)"
         true
     } else {
@@ -47,12 +44,13 @@ def main [--skip-deny] {
     $ok = (run_step "cargo clippy --locked --manifest-path experiments/torii-console/Cargo.toml --all-targets -- -D warnings" {
         cargo clippy --locked --manifest-path experiments/torii-console/Cargo.toml --all-targets -- -D warnings
     }) and $ok
-    $ok = (run_step "cargo test --locked --manifest-path experiments/torii-console/Cargo.toml" {
+    print '▶ cargo test --locked --manifest-path experiments/torii-console/Cargo.toml'
+    let snapshot_ok = (do {
         let tests = (cargo test --locked --manifest-path experiments/torii-console/Cargo.toml -- --format pretty | complete)
         if $tests.exit_code != 0 {
             print $tests.stdout
             print $tests.stderr
-            exit $tests.exit_code
+            return false
         }
         for name in [
             "snapshot::tests::argument_limits_and_epoch_fail_closed"
@@ -61,11 +59,13 @@ def main [--skip-deny] {
         ] {
             if ($tests.stdout | lines | any {|line| $line == $"test ($name) ... ok" }) == false {
                 print -e $"Missing successful Console snapshot check: ($name)"
-                exit 1
+                return false
             }
         }
         print "console_snapshot_fixture=passed"
-    }) and $ok
+        true
+    })
+    $ok = $snapshot_ok and $ok
     if not $skip_deny {
         $ok = (run_step "cargo deny --manifest-path experiments/torii-console/Cargo.toml --config experiments/torii-console/deny.toml check" {
             nu scripts/tools.nu ensure cargo-deny
