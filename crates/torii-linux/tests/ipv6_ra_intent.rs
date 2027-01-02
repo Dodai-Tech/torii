@@ -166,3 +166,70 @@ fn never_uses_infinite_lifetime_even_for_large_deadlines() {
     assert_eq!(a.valid_seconds, u32::MAX - 1);
     assert_eq!(a.preferred_seconds, u32::MAX - 1);
 }
+
+#[test]
+fn adjacent_lans_roll_over_without_cross_scope_or_firewall_changes() {
+    let firewall = torii_linux::ipv6_policy::render_block().to_owned();
+    let lans = [
+        Lan {
+            name: "home".into(),
+            subnet_index: 1,
+        },
+        Lan {
+            name: "guest".into(),
+            subnet_index: 2,
+        },
+    ];
+    let plan = |prefix: &str, now| {
+        ipv6_delegation::plan(
+            true,
+            prefix.parse().expect("prefix"),
+            56,
+            &lans,
+            now,
+            10,
+            20,
+        )
+        .expect("delegation")
+    };
+    let mut r = Reconciler::new(Clock::Established(7), 100).expect("clock");
+    let old = r
+        .reconcile(obs(0, 100), Update::Delegation(plan("fd00:1::", 100)))
+        .expect("initial");
+    assert_eq!(old.len(), 2);
+    assert!(project(&r, &old[0], &context(&old[1], 100)).is_err());
+    let rollover = r
+        .reconcile(obs(1, 105), Update::Delegation(plan("fd00:2::", 105)))
+        .expect("rollover");
+    assert_eq!(rollover.len(), 4);
+    for initial in &old {
+        assert!(project(&r, initial, &context(initial, 105)).is_err());
+        let deprecated = rollover
+            .iter()
+            .find(|i| i.assignment == initial.assignment)
+            .expect("old scope");
+        let a = project(&r, deprecated, &context(deprecated, 105)).expect("deprecated");
+        assert_eq!((a.preferred_seconds, a.valid_seconds), (0, 12));
+    }
+    let tick = r.reconcile(obs(2, 120), Update::Tick).expect("expiry");
+    for initial in &old {
+        let withdrawal = tick
+            .iter()
+            .find(|i| i.assignment == initial.assignment)
+            .expect("withdrawal");
+        assert_eq!(withdrawal.lifecycle, Lifecycle::Withdraw);
+        assert_eq!(
+            project(&r, withdrawal, &context(withdrawal, 120))
+                .expect("project withdrawal")
+                .valid_seconds,
+            0
+        );
+    }
+    assert_eq!(
+        tick.iter()
+            .filter(|i| i.lifecycle != Lifecycle::Withdraw)
+            .count(),
+        2
+    );
+    assert_eq!(torii_linux::ipv6_policy::render_block(), firewall);
+}
