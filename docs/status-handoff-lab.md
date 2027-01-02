@@ -139,7 +139,7 @@ Passing markers are `status_handoff_lab_identities`,
   this does not prove that a real service drains in-flight work, that a blocked
   write is interruptible, or that a supervisor enforces its own timeout. It also
   proves nothing about signalling *another* UID's process, which needs privilege.
-- **One response, not a service contract.** Phase 6 proves that the real service
+- **One response, not a service contract.** [Hosted run 53289266820](https://github.com/Dodai-Tech/torii/actions/runs/53289266820) passed phase 6. It proves that the real service
   can start under a separate unprivileged identity with stdin closed, answer one
   mutual-TLS request from one fresh snapshot, and exit cleanly on `SIGTERM`. It
   does not test snapshot age, 503 behaviour, republish/refresh, worker drain or
