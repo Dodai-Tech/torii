@@ -523,6 +523,148 @@ mod service {
                 .collect())
         }
 
+        mod stream_composition {
+            use super::jump_records;
+            use torii_dhcp::wan_record_admission::{Evidence, Failure, Gate, Intent};
+            use torii_dhcp::wan_record_envelope::{Provenance, Writer, decode};
+
+            const EPOCH: u64 = 41;
+            const DELIVERY_BUDGET: u64 = 4;
+            const POLL_GAP: u64 = 30;
+            type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+            struct Captured {
+                line: String,
+                // The fixture owns the producer, emission schedule and its
+                // in-memory output. Bind those assertions before decoding.
+                expected: Provenance,
+            }
+
+            impl Captured {
+                fn admit(&self, gate: &mut Gate, now: u64) -> Result<Intent, Failure> {
+                    let frame = decode(&self.line).expect("decode own producer's framed notice");
+                    assert_eq!(frame.provenance, self.expected);
+                    gate.record(
+                        Evidence {
+                            epoch: self.expected.epoch,
+                            sequence: self.expected.sequence,
+                            sampled_at: self.expected.sampled_at,
+                            now,
+                            // Synthetic liveness, not a property of the frame.
+                            producer_alive: true,
+                        },
+                        frame.record,
+                    )
+                }
+            }
+
+            fn capture(epoch: u64, origin: u64) -> TestResult<[Captured; 4]> {
+                let mut writer = Writer::new(epoch)?;
+                let records = jump_records()?;
+                assert_eq!(records.len(), 4);
+                let mut frames = Vec::with_capacity(4);
+                // Startup, lease, renewal and shutdown. Use the fake clock's
+                // schedule shifted to this stream's origin, not decoded labels.
+                for ((sequence, offset), record) in
+                    [(1, 0), (2, 7), (3, 27), (4, 27)].into_iter().zip(records)
+                {
+                    let expected = Provenance {
+                        epoch,
+                        sequence,
+                        sampled_at: origin + offset,
+                    };
+                    frames.push(Captured {
+                        line: writer.frame(expected.sampled_at, &record)?.to_string(),
+                        expected,
+                    });
+                }
+                Ok(frames.try_into().ok().expect("four captured notices"))
+            }
+
+            fn gate(epoch: u64, now: u64) -> Gate {
+                Gate::new(epoch, now, DELIVERY_BUDGET, POLL_GAP, &[]).expect("fixture bounds")
+            }
+
+            fn acquire(gate: &mut Gate, startup: &Captured, lease: &Captured) {
+                assert_eq!(startup.admit(gate, 0), Ok(Intent::Withdraw));
+                assert!(matches!(
+                    lease.admit(gate, 7),
+                    Ok(Intent::Lease { deadline: 36, .. })
+                ));
+            }
+
+            #[test]
+            fn producer_notices_keep_conservative_deadlines_through_the_envelope() -> TestResult {
+                let [startup, lease, renewal, _] = capture(EPOCH, 0)?;
+                let mut gate = gate(EPOCH, 0);
+                acquire(&mut gate, &startup, &lease);
+                // The real serializer reported 53 remaining at sample 27.
+                // Delivery took one second, but the full budget is deducted.
+                assert!(matches!(
+                    renewal.admit(&mut gate, 28),
+                    Ok(Intent::Lease { deadline: 77, .. })
+                ));
+                assert_eq!(gate.poll(55, true), Ok(Intent::Hold));
+                assert_eq!(gate.poll(76, true), Ok(Intent::Hold));
+                assert_eq!(gate.poll(77, true), Err(Failure::TimeUnsafe));
+                assert_eq!(gate.poll(77, true), Err(Failure::Fenced));
+                Ok(())
+            }
+
+            #[test]
+            fn restart_fences_the_old_gate_and_requires_a_new_epoch() -> TestResult {
+                let [startup, lease, renewal, _] = capture(EPOCH, 0)?;
+                let [restarted, new_lease, _, _] = capture(EPOCH + 1, 9)?;
+                let mut active = gate(EPOCH, 0);
+                acquire(&mut active, &startup, &lease);
+                assert_eq!(
+                    restarted.admit(&mut active, 9),
+                    Err(Failure::UntrustedRecord)
+                );
+                assert_eq!(renewal.admit(&mut active, 27), Err(Failure::Fenced));
+
+                let mut new_gate = gate(EPOCH + 1, 9);
+                assert_eq!(restarted.admit(&mut new_gate, 9), Ok(Intent::Withdraw));
+                assert!(matches!(
+                    new_lease.admit(&mut new_gate, 16),
+                    Ok(Intent::Lease { deadline: 45, .. })
+                ));
+
+                // A queued startup arriving within budget at a new gate
+                // has the right sequence and reason but the wrong epoch.
+                let mut waiting = gate(EPOCH + 2, 1);
+                assert_eq!(
+                    startup.admit(&mut waiting, 1),
+                    Err(Failure::UntrustedRecord)
+                );
+                assert_eq!(waiting.poll(1, true), Err(Failure::Fenced));
+                Ok(())
+            }
+
+            #[test]
+            fn a_missing_notice_fences_even_if_the_next_frame_is_timely() -> TestResult {
+                let [startup, lease, renewal, shutdown] = capture(EPOCH, 0)?;
+                let mut gate = gate(EPOCH, 0);
+                acquire(&mut gate, &startup, &lease);
+                assert_eq!(shutdown.admit(&mut gate, 27), Err(Failure::UntrustedRecord));
+                assert_eq!(renewal.admit(&mut gate, 27), Err(Failure::Fenced));
+                Ok(())
+            }
+
+            #[test]
+            fn buffered_renewal_past_the_delivery_budget_fences_before_lease_expiry() -> TestResult
+            {
+                let [startup, lease, renewal, shutdown] = capture(EPOCH, 0)?;
+                let mut gate = gate(EPOCH, 0);
+                acquire(&mut gate, &startup, &lease);
+                // Within the poll bound and before deadline 36, but 5 seconds
+                // elapsed since sample 27: the renewal cannot be trusted.
+                assert_eq!(renewal.admit(&mut gate, 32), Err(Failure::TimeUnsafe));
+                assert_eq!(shutdown.admit(&mut gate, 32), Err(Failure::Fenced));
+                Ok(())
+            }
+        }
+
         fn consumer() -> io::Result<(
             torii_dhcp::wan_reconcile::Reconciler<RecordingExecutor>,
             RecordingExecutor,
