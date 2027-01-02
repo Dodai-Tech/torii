@@ -100,7 +100,8 @@ Passing markers are `status_handoff_lab_identities`,
 `status_handoff_lab_least_privilege`,
 `status_handoff_lab_publisher_private`,
 `status_handoff_lab_publisher_refuses_group`,
-`status_handoff_lab_reader_mtls`, `status_handoff_lab_service_handoff` and
+`status_handoff_lab_reader_mtls`, `status_handoff_lab_service_handoff`,
+`status_handoff_lab_service_stale` and
 `status_handoff_lab`.
 
 6. **The real service under the reader identity.** The
@@ -130,6 +131,20 @@ Passing markers are `status_handoff_lab_identities`,
    [Hosted run 53292438542](https://github.com/Dodai-Tech/torii/actions/runs/53292438542)
    passed `status_handoff_lab_service_handoff`: the same non-root reader service
    returned both publisher-owned snapshots over loopback mTLS, in order.
+
+8. **A stale replacement is refused, then recovered.** The same service, still
+   running as the reader UID, serves a valid publisher-owned snapshot with `200`.
+   The publisher then atomically replaces it with a snapshot whose observation
+   time is 900 s old while the service was configured with a 300 s bound, and the
+   next authenticated request must return `503` with `Content-Length: 0` and an
+   empty body. The smoke also fails if either gateway id appears in the refusal's
+   body or headers, so a stale answer cannot quietly be the previous snapshot.
+   A second marker is written only after that refusal was observed; the publisher
+   then replaces the file again with a fresh observation, and the same process
+   must answer `200` with the new id. Each phase's evidence therefore precedes
+   the next publication, and the outcome depends on the published timestamps
+   rather than on how long the run waits. Marker:
+   `status_handoff_lab_service_stale`.
 
 ## What it does not establish
 
@@ -161,10 +176,16 @@ Passing markers are `status_handoff_lab_identities`,
   *provenance* across a UID boundary and proves one running service re-reads a
   replaced file, but the replacement is made by the same fixture publisher in an
   orderly rename, the observation time is chosen by the lab, and the age limit is
-  widened to 300 s for the phase. It does not measure 503 for a stale, truncated
-  or removed snapshot, a rotation under load, worker drain with a request in
-  flight, or a supervisor that enforces its own timeout. A cooperative publisher
-  is not a racing or hostile one.
+  widened to 300 s for the phase. Phase 8 does measure the refusal: see the
+  limits below, which still exclude a rotation under load, worker drain with a
+  request in flight, and a supervisor that enforces its own timeout. A cooperative
+  publisher is not a racing or hostile one.
+- **A refused stale snapshot is not a drain test.** Phase 8 shows `503` with an
+  empty body for one aged-out snapshot and recovery on the next fresh one, from
+  the same process. It does not test a removed, truncated or unreadable file, a
+  request in flight during the replacement, capacity or worker limits, or a
+  service manager's timeout. The publisher is the cooperative fixture, so a
+  racing or hostile writer remains out of scope.
 - **One response, not a service contract.** [Hosted run 53289266820](https://github.com/Dodai-Tech/torii/actions/runs/53289266820) passed phase 6. It proves that the real service
   can start under a separate unprivileged identity with stdin closed, answer one
   mutual-TLS request from one fresh snapshot, and exit cleanly on `SIGTERM`. It

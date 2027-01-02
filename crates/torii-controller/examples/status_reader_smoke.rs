@@ -246,6 +246,58 @@ mod linux {
         GatewayStatus::decode(&response[body..]).map_err(|error| format!("protobuf: {error}"))
     }
 
+    /// One bounded mutual-TLS exchange, returned unparsed.
+    ///
+    /// The 503 path is the reason this exists: [`get_status`] insists on `200`
+    /// and a decodable body, so it cannot observe the refusal at all.
+    fn get_raw(
+        address: SocketAddr,
+        config: &ClientConfig,
+    ) -> Result<(u16, String, Vec<u8>), String> {
+        let socket = TcpStream::connect(address).map_err(|error| format!("connect: {error}"))?;
+        socket
+            .set_read_timeout(Some(EXCHANGE))
+            .map_err(|error| format!("read timeout: {error}"))?;
+        socket
+            .set_write_timeout(Some(EXCHANGE))
+            .map_err(|error| format!("write timeout: {error}"))?;
+        let client = ClientConnection::new(
+            std::sync::Arc::new(config.clone()),
+            ServerName::try_from("localhost").map_err(|error| format!("server name: {error}"))?,
+        )
+        .map_err(|error| format!("tls client: {error}"))?;
+        let mut tls = StreamOwned::new(client, socket);
+        tls.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .map_err(|error| format!("request: {error}"))?;
+        // The service closes after one response, so reading to EOF is bounded by
+        // the response size, not by waiting for a keep-alive peer.
+        let mut response = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    response.extend_from_slice(&chunk[..read]);
+                    if response.len() > MAX_RESPONSE {
+                        return Err("response exceeds the bound".to_owned());
+                    }
+                }
+                Err(error) => return Err(format!("read: {error}")),
+            }
+        }
+        let body = body_start(&response).ok_or("no header terminator in the response")?;
+        let headers = std::str::from_utf8(&response[..body])
+            .map_err(|_| "non-UTF-8 headers".to_owned())?
+            .to_owned();
+        let status = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| format!("status line: {}", headers.lines().next().unwrap_or("empty")))?;
+        Ok((status, headers, response[body..].to_vec()))
+    }
+
     fn body_start(response: &[u8]) -> Option<usize> {
         response
             .windows(4)
@@ -398,7 +450,11 @@ mod linux {
         }
     }
 
-    const USAGE: &str = "usage: status_reader_smoke ABSOLUTE_DIR ABSOLUTE_TORII_STATUS | --handoff ABSOLUTE_WORKDIR ABSOLUTE_SNAPSHOT ABSOLUTE_MARKER AWAIT_ID ABSOLUTE_TORII_STATUS";
+    const USAGE: &str = "usage: status_reader_smoke ABSOLUTE_DIR ABSOLUTE_TORII_STATUS | --handoff ABSOLUTE_WORKDIR ABSOLUTE_SNAPSHOT ABSOLUTE_MARKER AWAIT_ID ABSOLUTE_TORII_STATUS | --stale ABSOLUTE_WORKDIR ABSOLUTE_SNAPSHOT STALE_MARKER FRESH_MARKER ABSOLUTE_TORII_STATUS";
+
+    /// Max age advertised to the service in the staleness mode; a snapshot older
+    /// than this must be refused rather than served.
+    const STALE_MAX_AGE: u64 = 300;
 
     /// The caller's own directory, so fixture files are never written elsewhere.
     fn caller_directory(path: &Path, effective: u32) -> Result<(), String> {
@@ -432,6 +488,128 @@ mod linux {
             ));
         }
         Ok(())
+    }
+
+    /// The opt-in staleness mode: 200, then a refused stale replacement, then 200.
+    ///
+    /// Every phase writes its marker only after the service's own response was
+    /// observed, so the caller cannot publish the next snapshot early.
+    struct Stale {
+        workdir: PathBuf,
+        snapshot: PathBuf,
+        stale_marker: PathBuf,
+        fresh_marker: PathBuf,
+        binary: PathBuf,
+        effective: u32,
+    }
+
+    impl Stale {
+        fn parse(args: &[std::ffi::OsString]) -> Result<Self, String> {
+            let [workdir, snapshot, stale_marker, fresh_marker, binary] = args else {
+                return Err(USAGE.to_owned());
+            };
+            let (workdir, snapshot, stale_marker, fresh_marker, binary) = (
+                PathBuf::from(workdir),
+                PathBuf::from(snapshot),
+                PathBuf::from(stale_marker),
+                PathBuf::from(fresh_marker),
+                PathBuf::from(binary),
+            );
+            for path in [&workdir, &snapshot, &stale_marker, &fresh_marker, &binary] {
+                if !path.is_absolute() {
+                    return Err("absolute paths required".to_owned());
+                }
+            }
+            if stale_marker == fresh_marker {
+                return Err("the two markers must differ".to_owned());
+            }
+            let effective = unprivileged()?;
+            caller_directory(&workdir, effective)?;
+            Ok(Self {
+                workdir,
+                snapshot,
+                stale_marker,
+                fresh_marker,
+                binary,
+                effective,
+            })
+        }
+    }
+
+    /// Prove the service refuses a stale publisher replacement instead of
+    /// serving the old bytes, then serves a fresh replacement again.
+    ///
+    /// The stale and fresh observation times are chosen by the publisher, so the
+    /// outcome does not depend on how long this process waits. `--stale` covers
+    /// one valid snapshot, one refusal and one recovery from the same service.
+    fn staleness(args: &[std::ffi::OsString]) -> Result<String, String> {
+        let plan = Stale::parse(args)?;
+        let (published, owner) = read_published(&plan.snapshot, plan.effective)?;
+        let first = published.gateway_id;
+        let materials = materials(&plan.workdir)?;
+        let fixture = configure(&plan.workdir, &materials, &plan.snapshot, STALE_MAX_AGE)?;
+        let (supervised, receiver) = spawn(&fixture, &plan.binary)?;
+        let _ready = await_ready(&fixture.stderr, &receiver)?;
+
+        // Phase one: the valid publisher-owned snapshot is served.
+        let served = get_status(fixture.address, &fixture.client)?;
+        if served.gateway_id != first {
+            return Err(format!(
+                "the first response served {} not {first}",
+                served.gateway_id
+            ));
+        }
+
+        // Phase two: a stale replacement must be refused, and the refusal must
+        // carry neither the old nor the new observation.
+        write_private(&plan.stale_marker, b"first-response\n")
+            .map_err(|error| format!("stale marker: {error}"))?;
+        let stale = await_change(&plan.snapshot, &first)?;
+        let (code, headers, body) = get_raw(fixture.address, &fixture.client)?;
+        if code != 503 {
+            return Err(format!("the stale replacement was served as {code}"));
+        }
+        if !body.is_empty() {
+            return Err(format!("the refusal carried {} bytes", body.len()));
+        }
+        if !headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("content-length: 0"))
+        {
+            return Err("the refusal did not declare an empty body".to_owned());
+        }
+        let refused = code;
+        let refused_bytes = body.len();
+        let leaked = |id: &str| {
+            body.windows(id.len()).any(|window| window == id.as_bytes()) || headers.contains(id)
+        };
+        if leaked(&first) || leaked(&stale) {
+            return Err("the refusal echoed a snapshot observation".to_owned());
+        }
+
+        // Phase three: a fresh replacement is served again by the same process.
+        write_private(&plan.fresh_marker, b"stale-observed\n")
+            .map_err(|error| format!("fresh marker: {error}"))?;
+        let fresh = await_change(&plan.snapshot, &stale)?;
+        let (code, _, body) = get_raw(fixture.address, &fixture.client)?;
+        if code != 200 {
+            return Err(format!("the fresh replacement was served as {code}"));
+        }
+        let recovered =
+            GatewayStatus::decode(body.as_slice()).map_err(|error| format!("protobuf: {error}"))?;
+        if recovered.gateway_id != fresh {
+            return Err(format!(
+                "the recovery served {} not {fresh}",
+                recovered.gateway_id
+            ));
+        }
+
+        let stopped = supervised.stop()?;
+        report(&fixture, &stopped)?;
+        Ok(format!(
+            "status_reader_smoke=passed mode=staleness uid={} snapshot_uid={owner} first={first} stale={stale} stale_status={refused} stale_bytes={refused_bytes} fresh={fresh} readiness=observed status=200 stdin=closed sigterm={stopped}",
+            plan.effective,
+        ))
     }
 
     /// The opt-in handoff mode: serve a snapshot this identity did not write.
@@ -508,6 +686,37 @@ mod linux {
         Ok((status, metadata.uid()))
     }
 
+    /// The gateway id currently published at `path`, decoded without trusting it.
+    fn published_id(path: &Path) -> Result<String, String> {
+        let file = std::fs::File::open(path).map_err(|error| format!("open: {error}"))?;
+        let mut bytes = Vec::new();
+        (&file)
+            .take(MAX_RESPONSE as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("read: {error}"))?;
+        GatewayStatus::decode(bytes.as_slice())
+            .map(|status| status.gateway_id)
+            .map_err(|error| format!("protobuf: {error}"))
+    }
+
+    /// Wait, bounded, for the published id to differ from `previous`.
+    ///
+    /// Only the caller observes this file; the served response is what proves
+    /// the service saw the change.
+    fn await_change(path: &Path, previous: &str) -> Result<String, String> {
+        let deadline = Instant::now() + REFRESH;
+        while Instant::now() < deadline {
+            let id = published_id(path)?;
+            if id != previous {
+                return Ok(id);
+            }
+            std::thread::sleep(POLL);
+        }
+        Err(format!(
+            "no replacement appeared within the bound; the snapshot still says {previous}"
+        ))
+    }
+
     /// Wait, bounded, for the publisher to replace the snapshot's observation.
     fn await_replacement(path: &Path, awaited: &str) -> Result<(), String> {
         let deadline = Instant::now() + REFRESH;
@@ -575,6 +784,9 @@ mod linux {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         if args.first().is_some_and(|first| first == "--handoff") {
             return handoff(&args[1..]);
+        }
+        if args.first().is_some_and(|first| first == "--stale") {
+            return staleness(&args[1..]);
         }
         let [directory, binary] = args.as_slice() else {
             return Err(USAGE.to_owned());

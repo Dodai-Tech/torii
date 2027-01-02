@@ -14,6 +14,12 @@ const UID_READER = 60002
 const UID_OUTSIDER = 60003
 const GID_HANDOFF = 60010
 
+# How far before "now" the staleness phase publishes its refused observation.
+# The smoke advertises its own max age to the service; this margin must exceed
+# that age, which the static tests check against the Rust constant rather than
+# trusting these two files to stay in step by luck.
+export const STALE_MARGIN_MS = 900_000
+
 def require [condition: bool, message: string] {
     if not $condition { error make {msg: $message} }
 }
@@ -172,6 +178,11 @@ def stat-mode [path: string] {
 
 def same-mode [left: string, right: string] {
     (octal-mode $left) == (octal-mode $right)
+}
+
+# Whole milliseconds since the epoch, for fixture observation times only.
+export def now-ms [] {
+    (date now | into int) / 1_000_000
 }
 
 def run-lab [fixture: string, torii: string, status: string, smoke: string] {
@@ -490,6 +501,75 @@ def run-lab [fixture: string, torii: string, status: string, smoke: string] {
         require ((ls -a $service_dir | length) == 1) $"the service wrote into the publisher directory: (ls -a $service_dir | get name | str join ', ')"
         require ((($handoff_report.fields | get -o first) != ($handoff_report.fields | get -o refreshed))) 'the two responses were the same observation'
         print 'status_handoff_lab_service_handoff=passed'
+
+        # Staleness across the same UID boundary: a valid publisher-owned
+        # snapshot is served, an atomically replaced *stale* one is refused with
+        # an empty body rather than the old bytes, and a fresh replacement is
+        # served again by the same process. The observation times are chosen by
+        # the publisher, so this does not depend on how long the run waits.
+        let stale_dir = ($scratch | path join service-stale)
+        checked [mkdir $stale_dir] | ignore
+        checked [chown $"($names.publisher):($names.group)" $stale_dir] | ignore
+        checked [chmod '0750' $stale_dir] | ignore
+        let stale_file = ($stale_dir | path join $file_name)
+        let publish_at = {|id: string, observed: string|
+            as-user $names.publisher [ $fixture_path publish-handoff-descriptor $stale_dir $stale_file ($UID_PUBLISHER | into string) ($GID_HANDOFF | into string) $id $observed ]
+        }
+        let stale_first = (do $publish_at 'stale-a' 'now')
+        require ($stale_first.code == 0) $"the first stale-phase publication failed: ($stale_first.stderr)"
+        let stale_work = ($scratch | path join stale-reader)
+        checked [mkdir $stale_work] | ignore
+        checked [chown $"($names.reader):($reader_primary)" $stale_work] | ignore
+        checked [chmod '0700' $stale_work] | ignore
+        let first_marker = ($stale_work | path join first-response)
+        let second_marker = ($stale_work | path join stale-observed)
+        let stale_out = ($stale_work | path join smoke.out)
+        let stale_err = ($stale_work | path join smoke.err)
+        let stale_job = (job spawn {
+            ^runuser -u $names.reader -- $smoke_path --stale $stale_work $stale_file $first_marker $second_marker $status_path out> $stale_out err> $stale_err
+        })
+        mut first_waited = 0
+        while (($first_marker | path exists) == false) and ($first_waited < 300) {
+            sleep 100ms
+            $first_waited = $first_waited + 1
+        }
+        require ($first_marker | path exists) $"the staleness service never served the first response: (try { open --raw $stale_err } catch { 'no diagnostics' })"
+        # Older than the max age the smoke advertises to the service.
+        let stale_observed = ((now-ms) - $STALE_MARGIN_MS | into string)
+        let stale_published = (do $publish_at 'stale-b' $stale_observed)
+        require ($stale_published.code == 0) $"the stale replacement failed: ($stale_published.stderr)"
+        mut second_waited = 0
+        while (($second_marker | path exists) == false) and ($second_waited < 300) {
+            sleep 100ms
+            $second_waited = $second_waited + 1
+        }
+        require ($second_marker | path exists) $"the reader service never observed the stale refusal: (try { open --raw $stale_err } catch { 'no diagnostics' })"
+        let fresh_published = (do $publish_at 'stale-c' 'now')
+        require ($fresh_published.code == 0) $"the recovery publication failed: ($fresh_published.stderr)"
+        mut stale_finished = 0
+        while ((job list | length) > 0) and ($stale_finished < 400) {
+            sleep 100ms
+            $stale_finished = $stale_finished + 1
+        }
+        if (job list | length) > 0 {
+            job kill $stale_job
+            error make {msg: "the staleness service did not finish after the recovery"}
+        }
+        let stale_report = if ($stale_out | path exists) {
+            parse-smoke (open --raw $stale_out)
+        } else {
+            error make {msg: "the staleness service wrote no report"}
+        }
+        require ($stale_report.passed) $"the staleness smoke reported no success: (try { open --raw $stale_err } catch { 'no diagnostics' })"
+        for expected in [mode=staleness first=stale-a stale=stale-b stale_status=503 stale_bytes=0 fresh=stale-c readiness=observed status=200 stdin=closed sigterm=clean] {
+            let pair = ($expected | split row '=')
+            require (($stale_report.fields | get -o ($pair | get 0)) == ($pair | get 1)) $"the staleness smoke reported ($expected) as ($stale_report.fields | get -o ($pair | get 0))"
+        }
+        require (($stale_report.fields | get -o uid) == $reader_uid) 'the staleness service did not run as the configured reader'
+        require (($stale_report.fields | get -o snapshot_uid) == ($UID_PUBLISHER | into string)) 'the served stale-phase snapshot was not owned by the publisher'
+        require (((checked [stat -c %u $second_marker]).stdout | str trim) == $reader_uid) 'the staleness marker was not written by the reader identity'
+        require ((ls -a $stale_dir | length) == 1) $"the service wrote into the stale publisher directory: (ls -a $stale_dir | get name | str join ', ')"
+        print 'status_handoff_lab_service_stale=passed'
 
         # Negative: the unchanged publisher, whose contract requires privacy.
         let private = ($scratch | path join publisher-private)

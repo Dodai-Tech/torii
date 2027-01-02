@@ -5,7 +5,7 @@
 # creates a user, a group or a permission.
 use std/assert
 use runner.nu *
-use ../ci/status_handoff_lab.nu [accepted-cases access cases compose-failure describe-error octal-mode parse-report parse-smoke]
+use ../ci/status_handoff_lab.nu [STALE_MARGIN_MS accepted-cases access cases compose-failure describe-error now-ms octal-mode parse-report parse-smoke]
 
 def "test handoff lab: a reader needs directory search and file read" [] {
     assert equal (access "750" "640") {group_read: true, other_read: false, write: false}
@@ -142,6 +142,19 @@ def "test handoff lab: the service smoke report is parsed strictly" [] {
         # this fails if the parser ever half-reads one of these lines.
         assert (($refused | get -o msg) != null) $"the smoke parser accepted ($bad)"
     }
+}
+
+def "test handoff lab: the stale margin exceeds the age the smoke advertises" [] {
+    # `now-ms` must be epoch *milliseconds*: seconds or nanoseconds would still
+    # look "old" to the service and hide the unit mistake instead of failing.
+    let now = (now-ms)
+    assert ($now > 1_700_000_000_000) $"now-ms returned ($now), which is not epoch milliseconds"
+    assert ($now < 4_000_000_000_000) $"now-ms returned ($now), which is not epoch milliseconds"
+    # The refused observation must be older than the age the smoke advertises,
+    # read from the Rust source so the two cannot drift apart silently.
+    let source = (open --raw (($env.CURRENT_FILE | path dirname | path join .. .. 'crates' 'torii-controller' 'examples' 'status_reader_smoke.rs')))
+    let advertised = ($source | parse --regex 'const STALE_MAX_AGE: u64 = (?<secs>\d+);' | get secs | first | into int)
+    assert (($STALE_MARGIN_MS / 1000) > ($advertised * 2)) $"a ($STALE_MARGIN_MS) ms margin is too close to the ($advertised) s bound"
 }
 
 def main [] { run-tests }
